@@ -83,8 +83,9 @@ namespace Files.App.Helpers
 			// Reset cut mode
 			context.ShellPage.SlimContentPage.ItemManipulationModel.RefreshItemsOpacity();
 
+			var selectedItems = SelectedItemsOperationHelpers.GetTopLevelItems(context.SelectedItems);
 			ConcurrentBag<IStorageItem> items = [];
-			var itemsCount = context.SelectedItems.Count;
+			var itemsCount = selectedItems.Count;
 			var statusCenterItem = itemsCount > 50 ? StatusCenterHelper.AddCard_Prepare() : null;
 			var dataPackage = new DataPackage() { RequestedOperation = type };
 
@@ -98,7 +99,7 @@ namespace Files.App.Helpers
 					statusCenterItem.Progress.ReportStatus(FileSystemStatusCode.InProgress);
 				}
 
-				await context.SelectedItems.ToList().ParallelForEachAsync(async listedItem =>
+				await selectedItems.ParallelForEachAsync(async listedItem =>
 				{
 					// Update the status to increase processed count by one
 					if (statusCenterItem is not null)
@@ -152,7 +153,7 @@ namespace Files.App.Helpers
 
 				if ((FileSystemStatusCode)ex.HResult is FileSystemStatusCode.Unauthorized)
 				{
-					var filePaths = context.SelectedItems.Select(x => x.ItemPath).ToArray();
+					var filePaths = selectedItems.Select(x => x.ItemPath).ToArray();
 					await FileOperationsHelpers.SetClipboard(filePaths, type);
 
 					return;

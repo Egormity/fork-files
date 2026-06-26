@@ -30,7 +30,7 @@ namespace Files.App.Actions
 		protected async Task DeleteItemsAsync(bool permanently)
 		{
 			var items =
-				context.SelectedItems.Select(item =>
+				SelectedItemsOperationHelpers.GetTopLevelItems(context.SelectedItems).Select(item =>
 					StorageHelpers.FromPathAndType(
 						item.ItemPath,
 						item.PrimaryItemAttribute is StorageItemTypes.File

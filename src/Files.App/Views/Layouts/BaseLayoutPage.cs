@@ -1055,13 +1055,23 @@ namespace Files.App.Views.Layouts
 		{
 			try
 			{
-				var itemList = e.Items.OfType<ListedItem>().ToList();
+				var itemList = GetItemsForDrag(e);
 				var firstItem = itemList.FirstOrDefault();
+				if (firstItem is null)
+				{
+					e.Cancel = true;
+					return;
+				}
+
+				e.Data.RequestedOperation = DataPackageOperation.Move | DataPackageOperation.Copy | DataPackageOperation.Link;
+
 				var sortedItems = SortingHelper.OrderFileList(itemList, FolderSettings.DirectorySortOption, FolderSettings.DirectorySortDirection, FolderSettings.SortDirectoriesAlongsideFiles, FolderSettings.SortFilesFirst).ToList();
 				var orderedItems = sortedItems.SkipWhile(x => x != firstItem).Concat(sortedItems.TakeWhile(x => x != firstItem)).ToList();
 
 				var shellItemList = SafetyExtensions.IgnoreExceptions(() => orderedItems.Select(x => new VanaraWindowsShell.ShellItem(x.ItemPath)).ToArray());
-				if (shellItemList?[0].FileSystemPath is not null && !InstanceViewModel.IsPageTypeSearchResults)
+				if (shellItemList?[0].FileSystemPath is not null &&
+					!InstanceViewModel.IsPageTypeSearchResults &&
+					orderedItems.All(item => string.Equals(GetParentDir(item.ItemPath), GetParentDir(firstItem.ItemPath), StringComparison.OrdinalIgnoreCase)))
 				{
 					var iddo = shellItemList[0].Parent.GetChildrenUIObjects<IDataObject>(HWND.NULL, shellItemList);
 					shellItemList.ForEach(x => x.Dispose());
@@ -1075,8 +1085,16 @@ namespace Files.App.Views.Layouts
 				}
 				else
 				{
+					shellItemList?.ForEach(x => x.Dispose());
+
 					// Only support IStorageItem capable paths
-					var storageItemList = orderedItems.Where(x => !(x.IsHiddenItem && x.IsLinkItem && x.IsRecycleBinItem && x.IsShortcut)).Select(x => VirtualStorageItem.FromListedItem(x));
+					var storageItemList = orderedItems.Where(x => !(x.IsHiddenItem && x.IsLinkItem && x.IsRecycleBinItem && x.IsShortcut)).Select(x => VirtualStorageItem.FromListedItem(x)).ToList();
+					if (storageItemList.Count == 0)
+					{
+						e.Cancel = true;
+						return;
+					}
+
 					e.Data.SetStorageItems(storageItemList, false);
 				}
 
@@ -1088,6 +1106,21 @@ namespace Files.App.Views.Layouts
 			{
 				e.Cancel = true;
 			}
+		}
+
+		protected virtual List<ListedItem> GetItemsForDrag(DragItemsStartingEventArgs e)
+		{
+			var dragItems = e.Items.OfType<ListedItem>().ToList();
+			var firstItem = dragItems.FirstOrDefault();
+
+			if (firstItem is not null &&
+				SelectedItems is { Count: > 0 } selectedItems &&
+				selectedItems.Contains(firstItem))
+			{
+				return SelectedItemsOperationHelpers.GetTopLevelItems(selectedItems);
+			}
+
+			return SelectedItemsOperationHelpers.GetTopLevelItems(dragItems);
 		}
 
 		protected virtual void FileList_DragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)

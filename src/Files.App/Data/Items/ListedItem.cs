@@ -64,7 +64,16 @@ namespace Files.App.Utils
 
 		public string FolderRelativeId { get; set; }
 
-		public bool ContainsFilesOrFolders { get; set; } = true;
+		private bool containsFilesOrFolders = true;
+		public bool ContainsFilesOrFolders
+		{
+			get => containsFilesOrFolders;
+			set
+			{
+				if (SetProperty(ref containsFilesOrFolders, value))
+					OnPropertyChanged(nameof(IsExpandableTreeFolder));
+			}
+		}
 
 		private bool needsPlaceholderGlyph = true;
 		public bool NeedsPlaceholderGlyph
@@ -483,6 +492,101 @@ namespace Files.App.Utils
 		public bool IsPinned => App.QuickAccessManager.Model.PinnedFolders.Contains(itemPath);
 		public bool IsDriveRoot => ItemPath == PathNormalization.GetPathRoot(ItemPath);
 		public bool IsElevationRequired { get; set; }
+
+		private int treeDepth;
+		public int TreeDepth
+		{
+			get => treeDepth;
+			set
+			{
+				if (SetProperty(ref treeDepth, value))
+				{
+					OnPropertyChanged(nameof(TreeIndentOffset));
+					OnPropertyChanged(nameof(TreeIndentWidth));
+				}
+			}
+		}
+
+		public double TreeIndentOffset => TreeDepth * 20d;
+
+		public GridLength TreeIndentWidth => new(TreeIndentOffset);
+
+		public GridLength TreeDisclosureWidth => ShouldReserveTreeDisclosureSpace ? new GridLength(18d) : new GridLength(0d);
+
+		private bool isTreeExpanded;
+		public bool IsTreeExpanded
+		{
+			get => isTreeExpanded;
+			set
+			{
+				if (SetProperty(ref isTreeExpanded, value))
+				{
+					OnPropertyChanged(nameof(TreeChevronGlyph));
+				}
+			}
+		}
+
+		private bool isTreeLoading;
+		public bool IsTreeLoading
+		{
+			get => isTreeLoading;
+			set => SetProperty(ref isTreeLoading, value);
+		}
+
+		private bool isTreeKnownEmpty;
+		public bool IsTreeKnownEmpty
+		{
+			get => isTreeKnownEmpty;
+			set
+			{
+				if (SetProperty(ref isTreeKnownEmpty, value))
+					OnPropertyChanged(nameof(IsExpandableTreeFolder));
+			}
+		}
+
+		public bool IsExpandableTreeFolder => IsFolder && !IsArchive && !IsShortcut && ContainsFilesOrFolders && !IsTreeKnownEmpty;
+
+		public bool ShouldReserveTreeDisclosureSpace => true;
+
+		public string TreeChevronGlyph => IsTreeExpanded ? "\uE70D" : "\uE76C";
+
+		public void SetTreeNodeState(int depth, bool expanded, bool loading, bool knownEmpty, bool notify = true)
+		{
+			var shouldNotifyDepth = treeDepth != depth;
+			var shouldNotifyExpanded = isTreeExpanded != expanded;
+			var shouldNotifyLoading = isTreeLoading != loading;
+			var shouldNotifyKnownEmpty = isTreeKnownEmpty != knownEmpty;
+
+			treeDepth = depth;
+			isTreeExpanded = expanded;
+			isTreeLoading = loading;
+			isTreeKnownEmpty = knownEmpty;
+
+			if (!notify)
+				return;
+
+			if (shouldNotifyDepth)
+			{
+				OnPropertyChanged(nameof(TreeDepth));
+				OnPropertyChanged(nameof(TreeIndentOffset));
+				OnPropertyChanged(nameof(TreeIndentWidth));
+			}
+
+			if (shouldNotifyExpanded)
+			{
+				OnPropertyChanged(nameof(IsTreeExpanded));
+				OnPropertyChanged(nameof(TreeChevronGlyph));
+			}
+
+			if (shouldNotifyLoading)
+				OnPropertyChanged(nameof(IsTreeLoading));
+
+			if (shouldNotifyKnownEmpty)
+			{
+				OnPropertyChanged(nameof(IsTreeKnownEmpty));
+				OnPropertyChanged(nameof(IsExpandableTreeFolder));
+			}
+		}
 
 		private BaseStorageFile itemFile;
 		public BaseStorageFile ItemFile

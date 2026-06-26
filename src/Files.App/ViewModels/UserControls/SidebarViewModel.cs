@@ -1425,14 +1425,40 @@ namespace Files.App.ViewModels.UserControls
 				}
 				else
 				{
-					await FilesystemHelpers.PerformOperationTypeAsync(args.RawEvent.AcceptedOperation, args.DroppedItem, locationItem.Path, false, true);
+					var storageItems = await Utils.Storage.FilesystemHelpers.GetDraggedStorageItems(args.DroppedItem);
+					var operation = GetDropOperation(args.RawEvent, storageItems, locationItem.Path, locationItem.IsDefaultLocation);
+					await FilesystemHelpers.PerformOperationTypeAsync(operation, args.DroppedItem, locationItem.Path, false, true);
 				}
 			}
 		}
 
-		private Task<ReturnResult> HandleDriveItemDroppedAsync(DriveItem driveItem, ItemDroppedEventArgs args)
+		private async Task<ReturnResult> HandleDriveItemDroppedAsync(DriveItem driveItem, ItemDroppedEventArgs args)
 		{
-			return FilesystemHelpers.PerformOperationTypeAsync(args.RawEvent.AcceptedOperation, args.RawEvent.DataView, driveItem.Path, false, true);
+			var storageItems = await Utils.Storage.FilesystemHelpers.GetDraggedStorageItems(args.DroppedItem);
+			var operation = GetDropOperation(args.RawEvent, storageItems, driveItem.Path, false);
+			return await FilesystemHelpers.PerformOperationTypeAsync(operation, args.RawEvent.DataView, driveItem.Path, false, true);
+		}
+
+		private static DataPackageOperation GetDropOperation(DragEventArgs rawEvent, IEnumerable<IStorageItemWithPath> storageItems, string destinationPath, bool isDefaultLocation)
+		{
+			if (rawEvent.AcceptedOperation != DataPackageOperation.None)
+				return rawEvent.AcceptedOperation;
+
+			if (rawEvent.Modifiers.HasFlag(DragDropModifiers.Alt) || rawEvent.Modifiers.HasFlag(DragDropModifiers.Control | DragDropModifiers.Shift))
+				return DataPackageOperation.Link;
+
+			if (rawEvent.Modifiers.HasFlag(DragDropModifiers.Control))
+				return DataPackageOperation.Copy;
+
+			if (rawEvent.Modifiers.HasFlag(DragDropModifiers.Shift))
+				return DataPackageOperation.Move | DataPackageOperation.Copy;
+
+			if (storageItems.Any(x => x.Item is ZipStorageFile || x.Item is ZipStorageFolder) || ZipStorageFolder.IsZipPath(destinationPath))
+				return DataPackageOperation.Copy;
+
+			return isDefaultLocation || storageItems.AreItemsInSameDrive(destinationPath)
+				? DataPackageOperation.Move | DataPackageOperation.Copy
+				: DataPackageOperation.Copy;
 		}
 
 		private async Task HandleTagItemDroppedAsync(FileTagItem fileTagItem, ItemDroppedEventArgs args)

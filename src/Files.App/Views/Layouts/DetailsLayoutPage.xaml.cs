@@ -4,6 +4,8 @@
 using CommunityToolkit.WinUI;
 using Files.App.Controls;
 using Files.App.UserControls.Selection;
+using Files.App.Utils.Storage;
+using Microsoft.Extensions.Logging;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -26,10 +28,18 @@ namespace Files.App.Views.Layouts
 		// Constants
 
 		private const int TAG_TEXT_BLOCK = 1;
+		private const int TREE_INSERT_CHUNK_SIZE = 100;
 
 		// Fields
 
 		private ListedItem? _nextItemToSelect;
+		private readonly Dictionary<ListedItem, CancellationTokenSource> treeLoadCancellations = [];
+		private readonly HashSet<string> treeFolderContentProbes = [];
+		private readonly SemaphoreSlim treeFolderContentProbeThrottle = new(2);
+		private CancellationTokenSource? treeRestoreCancellation;
+		private HashSet<string>? pendingExpandedTreePaths;
+		private string? pendingTreeRestorePath;
+		private bool isUpdatingTreeSelection;
 
 		/// <summary>
 		/// This reference is used to prevent unnecessary icon reloading by only reloading icons when their
@@ -176,6 +186,7 @@ namespace Files.App.Views.Layouts
 			FolderSettings.SortDirectionPreferenceUpdated += FolderSettings_SortDirectionPreferenceUpdated;
 			FolderSettings.SortOptionPreferenceUpdated += FolderSettings_SortOptionPreferenceUpdated;
 			ParentShellPageInstance.ShellViewModel.PageTypeUpdated += FilesystemViewModel_PageTypeUpdated;
+			ParentShellPageInstance.ShellViewModel.ItemLoadStatusChanged += ShellViewModel_ItemLoadStatusChanged;
 			UserSettingsService.LayoutSettingsService.PropertyChanged += LayoutSettingsService_PropertyChanged;
 
 			var parameters = (NavigationArguments)eventArgs.Parameter;
@@ -202,7 +213,79 @@ namespace Files.App.Views.Layouts
 			FolderSettings.SortDirectionPreferenceUpdated -= FolderSettings_SortDirectionPreferenceUpdated;
 			FolderSettings.SortOptionPreferenceUpdated -= FolderSettings_SortOptionPreferenceUpdated;
 			ParentShellPageInstance.ShellViewModel.PageTypeUpdated -= FilesystemViewModel_PageTypeUpdated;
+			ParentShellPageInstance.ShellViewModel.ItemLoadStatusChanged -= ShellViewModel_ItemLoadStatusChanged;
 			UserSettingsService.LayoutSettingsService.PropertyChanged -= LayoutSettingsService_PropertyChanged;
+			CancelTreeRestore();
+		}
+
+		private void ShellViewModel_ItemLoadStatusChanged(object sender, ItemLoadStatusChangedEventArgs e)
+		{
+			if (CollectionViewSource.IsSourceGrouped || ParentShellPageInstance is null)
+				return;
+
+			if (e.Status is ItemLoadStatusChangedEventArgs.ItemLoadStatus.Starting)
+			{
+				var expandedPaths = ParentShellPageInstance.ShellViewModel.FilesAndFolders
+					.Where(item => item.IsTreeExpanded)
+					.Select(item => item.ItemPath)
+					.Where(path => !string.IsNullOrWhiteSpace(path))
+					.ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+				if (expandedPaths.Count == 0)
+					return;
+
+				CancelTreeRestore();
+				pendingExpandedTreePaths = expandedPaths;
+				pendingTreeRestorePath = ParentShellPageInstance.ShellViewModel.WorkingDirectory;
+			}
+			else if (e.Status is ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete &&
+				pendingExpandedTreePaths is { Count: > 0 } expandedPaths &&
+				string.Equals(pendingTreeRestorePath, e.Path, StringComparison.OrdinalIgnoreCase))
+			{
+				pendingExpandedTreePaths = null;
+				pendingTreeRestorePath = null;
+				var restoreCancellation = new CancellationTokenSource();
+				treeRestoreCancellation = restoreCancellation;
+				_ = DispatcherQueue.EnqueueOrInvokeAsync(() => RestoreExpandedTreeNodesAsync(expandedPaths, e.Path!, restoreCancellation.Token));
+			}
+		}
+
+		private async Task RestoreExpandedTreeNodesAsync(IEnumerable<string> expandedPaths, string workingDirectory, CancellationToken cancellationToken)
+		{
+			try
+			{
+				if (ParentShellPageInstance is null ||
+					!string.Equals(ParentShellPageInstance.ShellViewModel.WorkingDirectory, workingDirectory, StringComparison.OrdinalIgnoreCase))
+				{
+					return;
+				}
+
+				foreach (var path in expandedPaths.OrderBy(path => path.Length))
+				{
+					cancellationToken.ThrowIfCancellationRequested();
+					var item = ParentShellPageInstance.ShellViewModel.FilesAndFolders.FirstOrDefault(item => string.Equals(item.ItemPath, path, StringComparison.OrdinalIgnoreCase));
+					if (item is not null)
+						await ExpandTreeNodeAsync(item);
+				}
+			}
+			catch (OperationCanceledException)
+			{
+			}
+			finally
+			{
+				if (treeRestoreCancellation?.Token == cancellationToken)
+				{
+					treeRestoreCancellation.Dispose();
+					treeRestoreCancellation = null;
+				}
+			}
+		}
+
+		private void CancelTreeRestore()
+		{
+			treeRestoreCancellation?.Cancel();
+			treeRestoreCancellation?.Dispose();
+			treeRestoreCancellation = null;
 		}
 
 		private void LayoutSettingsService_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -363,10 +446,163 @@ namespace Files.App.Views.Layouts
 
 		protected override void OnSelectionChanged(SelectionChangedEventArgs e)
 		{
+			if (isUpdatingTreeSelection)
+				return;
+
 			foreach (var item in e.AddedItems)
 				SetCheckboxSelectionState(item);
 
 			foreach (var item in e.RemovedItems)
+				SetCheckboxSelectionState(item);
+
+			var removedTreeItems = e.RemovedItems.OfType<ListedItem>().ToList();
+			SetTreeItemsSelected(removedTreeItems.SelectMany(GetVisibleTreeAncestors).Distinct().ToList(), false);
+
+			foreach (var item in removedTreeItems)
+				SetTreeDescendantsSelected(item, false);
+
+			var addedTreeItems = e.AddedItems.OfType<ListedItem>().ToList();
+			foreach (var item in addedTreeItems)
+				SetTreeDescendantsSelected(item, true);
+
+			SelectTreeAncestorsWithAllChildrenSelected(addedTreeItems);
+		}
+
+		private bool IsTreeItemSelected(ListedItem item)
+			=> FileList.SelectedItems.Contains(item);
+
+		private void SetTreeDescendantsSelected(ListedItem item, bool isSelected)
+		{
+			if (CollectionViewSource.IsSourceGrouped)
+				return;
+
+			SetTreeItemsSelected(GetVisibleTreeDescendants(item), isSelected);
+		}
+
+		private List<ListedItem> GetVisibleTreeDescendants(ListedItem item)
+		{
+			var visibleItems = ParentShellPageInstance?.ShellViewModel.FilesAndFolders;
+			if (visibleItems is null)
+				return [];
+
+			var parentIndex = visibleItems.IndexOf(item);
+			if (parentIndex < 0)
+				return [];
+
+			var descendants = new List<ListedItem>();
+			for (int i = parentIndex + 1; i < visibleItems.Count && visibleItems[i].TreeDepth > item.TreeDepth; i++)
+				descendants.Add(visibleItems[i]);
+
+			return descendants;
+		}
+
+		private List<ListedItem> GetVisibleTreeAncestors(ListedItem item)
+		{
+			var visibleItems = ParentShellPageInstance?.ShellViewModel.FilesAndFolders;
+			if (visibleItems is null || item.TreeDepth == 0)
+				return [];
+
+			var itemIndex = visibleItems.IndexOf(item);
+			if (itemIndex <= 0)
+				return [];
+
+			var ancestors = new List<ListedItem>();
+			var nextParentDepth = item.TreeDepth - 1;
+			for (int i = itemIndex - 1; i >= 0 && nextParentDepth >= 0; i--)
+			{
+				if (visibleItems[i].TreeDepth == nextParentDepth)
+				{
+					ancestors.Add(visibleItems[i]);
+					nextParentDepth--;
+				}
+			}
+
+			return ancestors;
+		}
+
+		private void SelectTreeAncestorsWithAllChildrenSelected(IReadOnlyList<ListedItem> items)
+		{
+			if (items.Count == 0 || CollectionViewSource.IsSourceGrouped)
+				return;
+
+			var selectedItems = FileList.SelectedItems.OfType<ListedItem>().ToHashSet();
+			var ancestorsToSelect = new List<ListedItem>();
+
+			foreach (var item in items)
+			{
+				foreach (var ancestor in GetVisibleTreeAncestors(item))
+				{
+					if (selectedItems.Contains(ancestor))
+						continue;
+
+					if (!AreVisibleTreeChildrenSelected(ancestor, selectedItems))
+						break;
+
+					ancestorsToSelect.Add(ancestor);
+					selectedItems.Add(ancestor);
+				}
+			}
+
+			SetTreeItemsSelected(ancestorsToSelect.Distinct().ToList(), true);
+		}
+
+		private bool AreVisibleTreeChildrenSelected(ListedItem parent, ISet<ListedItem> selectedItems)
+		{
+			var visibleItems = ParentShellPageInstance?.ShellViewModel.FilesAndFolders;
+			if (visibleItems is null)
+				return false;
+
+			var parentIndex = visibleItems.IndexOf(parent);
+			if (parentIndex < 0)
+				return false;
+
+			var childDepth = parent.TreeDepth + 1;
+			var hasChildren = false;
+			for (int i = parentIndex + 1; i < visibleItems.Count && visibleItems[i].TreeDepth > parent.TreeDepth; i++)
+			{
+				if (visibleItems[i].TreeDepth != childDepth)
+					continue;
+
+				hasChildren = true;
+				if (!selectedItems.Contains(visibleItems[i]))
+					return false;
+			}
+
+			return hasChildren;
+		}
+
+		private void SetTreeItemsSelected(IReadOnlyList<ListedItem> items, bool isSelected)
+		{
+			if (items.Count == 0)
+				return;
+
+			isUpdatingTreeSelection = true;
+			FileList.SelectionChanged -= FileList_SelectionChanged;
+
+			try
+			{
+				foreach (var item in items)
+				{
+					if (isSelected)
+					{
+						if (!FileList.SelectedItems.Contains(item))
+							FileList.SelectedItems.Add(item);
+					}
+					else
+					{
+						FileList.SelectedItems.Remove(item);
+					}
+				}
+			}
+			finally
+			{
+				FileList.SelectionChanged += FileList_SelectionChanged;
+				isUpdatingTreeSelection = false;
+			}
+
+			FileList_SelectionChanged(FileList, null);
+
+			foreach (var item in items)
 				SetCheckboxSelectionState(item);
 		}
 
@@ -487,6 +723,14 @@ namespace Files.App.Views.Layouts
 			{
 				e.Handled = true;
 			}
+			else if (!ctrlPressed && !shiftPressed && !e.KeyStatus.IsMenuKeyDown && e.Key == VirtualKey.Right)
+			{
+				e.Handled = await TryHandleTreeRightKeyAsync();
+			}
+			else if (!ctrlPressed && !shiftPressed && !e.KeyStatus.IsMenuKeyDown && e.Key == VirtualKey.Left)
+			{
+				e.Handled = TryHandleTreeLeftKey();
+			}
 			else if (e.KeyStatus.IsMenuKeyDown && (e.Key == VirtualKey.Left || e.Key == VirtualKey.Right || e.Key == VirtualKey.Up))
 			{
 				// Unfocus the GridView so keyboard shortcut can be handled
@@ -514,6 +758,232 @@ namespace Files.App.Views.Layouts
 					}
 				}
 			}
+		}
+
+		private void TreeExpander_Tapped(object sender, TappedRoutedEventArgs e)
+		{
+			e.Handled = true;
+		}
+
+		private void TreeExpander_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+		{
+			e.Handled = true;
+		}
+
+		private async void TreeExpander_Click(object sender, RoutedEventArgs e)
+		{
+			if ((sender as FrameworkElement)?.DataContext is ListedItem item)
+				await ToggleTreeNodeAsync(item);
+		}
+
+		private async Task ToggleTreeNodeAsync(ListedItem item)
+		{
+			if (item.IsTreeExpanded)
+				CollapseTreeNode(item);
+			else
+				await ExpandTreeNodeAsync(item);
+		}
+
+		private async Task ExpandTreeNodeAsync(ListedItem item)
+		{
+			if (ParentShellPageInstance is null ||
+				CollectionViewSource.IsSourceGrouped ||
+				item.IsTreeExpanded ||
+				item.IsTreeLoading ||
+				!item.IsExpandableTreeFolder)
+			{
+				return;
+			}
+
+			var visibleItems = ParentShellPageInstance.ShellViewModel.FilesAndFolders;
+			var insertIndex = visibleItems.IndexOf(item);
+			if (insertIndex < 0)
+				return;
+
+			var cancellationTokenSource = new CancellationTokenSource();
+			treeLoadCancellations[item] = cancellationTokenSource;
+			item.IsTreeLoading = true;
+
+			try
+			{
+				var children = await EnumerateTreeChildrenAsync(item, cancellationTokenSource.Token);
+				cancellationTokenSource.Token.ThrowIfCancellationRequested();
+
+				if (children.Count == 0)
+				{
+					item.ContainsFilesOrFolders = false;
+					item.IsTreeKnownEmpty = true;
+					item.IsTreeExpanded = false;
+					return;
+				}
+
+				var childDepth = item.TreeDepth + 1;
+				foreach (var child in children)
+					child.SetTreeNodeState(childDepth, false, false, false, false);
+
+				item.IsTreeExpanded = true;
+				await InsertTreeChildrenAsync(visibleItems, insertIndex + 1, children, cancellationTokenSource.Token);
+
+				if (IsTreeItemSelected(item))
+					SetTreeItemsSelected(children, true);
+			}
+			catch (OperationCanceledException)
+			{
+			}
+			catch (Exception ex)
+			{
+				App.Logger.LogWarning(ex, "Error expanding tree folder.");
+			}
+			finally
+			{
+				item.IsTreeLoading = false;
+				if (treeLoadCancellations.TryGetValue(item, out var registeredCts) && registeredCts == cancellationTokenSource)
+					treeLoadCancellations.Remove(item);
+
+				cancellationTokenSource.Dispose();
+			}
+		}
+
+		private async Task<List<ListedItem>> EnumerateTreeChildrenAsync(ListedItem item, CancellationToken cancellationToken)
+		{
+			if (ParentShellPageInstance is null)
+				return [];
+
+			var folderResult = await ParentShellPageInstance.ShellViewModel.GetFolderWithPathFromPathAsync(item.ItemPath, cancellationToken);
+			if (!folderResult || folderResult.Result?.Item is null)
+				return [];
+
+			var children = await UniversalStorageEnumerator.ListEntries(
+				folderResult.Result.Item,
+				folderResult.Result,
+				cancellationToken,
+				-1,
+				intermediateAction: null);
+
+			return SortingHelper.OrderFileList(
+				children,
+				FolderSettings.DirectorySortOption,
+				FolderSettings.DirectorySortDirection,
+				FolderSettings.SortDirectoriesAlongsideFiles,
+				FolderSettings.SortFilesFirst).ToList();
+		}
+
+		private async Task InsertTreeChildrenAsync(BulkConcurrentObservableCollection<ListedItem> visibleItems, int insertIndex, List<ListedItem> children, CancellationToken cancellationToken)
+		{
+			for (int i = 0; i < children.Count; i++)
+			{
+				cancellationToken.ThrowIfCancellationRequested();
+				visibleItems.Insert(insertIndex + i, children[i]);
+
+				if (i > 0 && i % TREE_INSERT_CHUNK_SIZE == 0)
+				{
+					await Task.Delay(1);
+					cancellationToken.ThrowIfCancellationRequested();
+				}
+			}
+		}
+
+		private void CollapseTreeNode(ListedItem item)
+		{
+			if (ParentShellPageInstance is null)
+				return;
+
+			if (treeLoadCancellations.Remove(item, out var cancellationTokenSource))
+			{
+				cancellationTokenSource.Cancel();
+				cancellationTokenSource.Dispose();
+			}
+
+			item.IsTreeExpanded = false;
+			item.IsTreeLoading = false;
+
+			var visibleItems = ParentShellPageInstance.ShellViewModel.FilesAndFolders;
+			var parentIndex = visibleItems.IndexOf(item);
+			if (parentIndex < 0)
+				return;
+
+			var startIndex = parentIndex + 1;
+			var removeCount = 0;
+			while (startIndex + removeCount < visibleItems.Count &&
+				visibleItems[startIndex + removeCount].TreeDepth > item.TreeDepth)
+			{
+				var descendant = visibleItems[startIndex + removeCount];
+				descendant.IsTreeExpanded = false;
+				descendant.IsTreeLoading = false;
+				removeCount++;
+			}
+
+			if (removeCount == 0)
+				return;
+
+			var removedItems = visibleItems.Skip(startIndex).Take(removeCount).ToList();
+			foreach (var removedItem in removedItems)
+				FileList.SelectedItems.Remove(removedItem);
+
+			for (int i = 0; i < removeCount; i++)
+				visibleItems.RemoveAt(startIndex);
+		}
+
+		private async Task<bool> TryHandleTreeRightKeyAsync()
+		{
+			if (FileList.SelectedItem is not ListedItem item || !item.IsExpandableTreeFolder)
+				return false;
+
+			if (!item.IsTreeExpanded)
+			{
+				await ExpandTreeNodeAsync(item);
+				return true;
+			}
+
+			var visibleItems = ParentShellPageInstance?.ShellViewModel.FilesAndFolders;
+			var itemIndex = visibleItems?.IndexOf(item) ?? -1;
+			if (visibleItems is not null &&
+				itemIndex >= 0 &&
+				itemIndex + 1 < visibleItems.Count &&
+				visibleItems[itemIndex + 1].TreeDepth > item.TreeDepth)
+			{
+				SelectTreeItem(visibleItems[itemIndex + 1]);
+			}
+
+			return true;
+		}
+
+		private bool TryHandleTreeLeftKey()
+		{
+			if (FileList.SelectedItem is not ListedItem item)
+				return false;
+
+			if (item.IsTreeExpanded)
+			{
+				CollapseTreeNode(item);
+				return true;
+			}
+
+			var visibleItems = ParentShellPageInstance?.ShellViewModel.FilesAndFolders;
+			var itemIndex = visibleItems?.IndexOf(item) ?? -1;
+			if (visibleItems is null || itemIndex <= 0 || item.TreeDepth == 0)
+				return false;
+
+			for (int i = itemIndex - 1; i >= 0; i--)
+			{
+				if (visibleItems[i].TreeDepth == item.TreeDepth - 1)
+				{
+					SelectTreeItem(visibleItems[i]);
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		private void SelectTreeItem(ListedItem item)
+		{
+			FileList.SelectedItems.Clear();
+			FileList.SelectedItems.Add(item);
+			FileList.ScrollIntoView(item);
+
+			if (FileList.ContainerFromItem(item) is ListViewItem listViewItem)
+				listViewItem.Focus(FocusState.Keyboard);
 		}
 
 		protected override bool CanGetItemFromElement(object element)
@@ -632,6 +1102,12 @@ namespace Files.App.Views.Layouts
 		{
 			// Skip opening selected items if the double tap doesn't capture an item
 			var originalElement = e.OriginalSource as FrameworkElement;
+			if (originalElement is not null && DependencyObjectHelpers.FindParent<Button>(originalElement) is { Name: "TreeExpanderButton" })
+			{
+				e.Handled = true;
+				return;
+			}
+
 			var dataContext = originalElement?.DataContext;
 
 			// Try to get the item from DataContext or from sender (ListView)
@@ -960,10 +1436,55 @@ namespace Files.App.Views.Layouts
 
 			base.FileList_ContainerContentChanging(sender, args);
 			SetCheckboxSelectionState(args.Item, args.ItemContainer as ListViewItem);
+			QueueTreeFolderEmptyProbe(args.Item as ListedItem);
 
 			selectionCheckbox.PointerEntered += SelectionCheckbox_PointerEntered;
 			selectionCheckbox.PointerExited += SelectionCheckbox_PointerExited;
 			selectionCheckbox.PointerCanceled += SelectionCheckbox_PointerCanceled;
+		}
+
+		private void QueueTreeFolderEmptyProbe(ListedItem? item)
+		{
+			if (item is null ||
+				item.TreeDepth > 0 ||
+				!item.IsExpandableTreeFolder ||
+				item.IsTreeExpanded ||
+				string.IsNullOrWhiteSpace(item.ItemPath) ||
+				!treeFolderContentProbes.Add(item.ItemPath))
+			{
+				return;
+			}
+
+			var probePath = item.ItemPath;
+			_ = DispatcherQueue.EnqueueOrInvokeAsync(async () =>
+			{
+				await treeFolderContentProbeThrottle.WaitAsync();
+
+				try
+				{
+					var containsItems = await Task.Run(() => FolderHelpers.CheckForFilesFolders(probePath));
+					if (!treeFolderContentProbes.Remove(probePath))
+						return;
+
+					if (item.IsTreeExpanded)
+						return;
+
+					if (!containsItems)
+					{
+						item.ContainsFilesOrFolders = false;
+						item.IsTreeKnownEmpty = true;
+					}
+				}
+				catch (Exception ex)
+				{
+					treeFolderContentProbes.Remove(probePath);
+					App.Logger.LogWarning(ex, "Error checking tree folder contents.");
+				}
+				finally
+				{
+					treeFolderContentProbeThrottle.Release();
+				}
+			});
 		}
 
 		private void SetCheckboxSelectionState(object item, ListViewItem? lviContainer = null)
