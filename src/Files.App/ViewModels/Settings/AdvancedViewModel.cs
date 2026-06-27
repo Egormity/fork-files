@@ -331,6 +331,20 @@ namespace Files.App.ViewModels.Settings
 			}
 		}
 
+		public bool OpenHomePageWhenLastTabClosed
+		{
+			get => UserSettingsService.GeneralSettingsService.OpenHomePageWhenLastTabClosed;
+			set
+			{
+				if (value != UserSettingsService.GeneralSettingsService.OpenHomePageWhenLastTabClosed)
+				{
+					UserSettingsService.GeneralSettingsService.OpenHomePageWhenLastTabClosed = value;
+
+					OnPropertyChanged();
+				}
+			}
+		}
+
 		public bool ShowSystemTrayIcon
 		{
 			get => UserSettingsService.GeneralSettingsService.ShowSystemTrayIcon;

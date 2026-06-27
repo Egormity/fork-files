@@ -12,6 +12,8 @@ namespace Files.App.UserControls.TabBar
 	/// </summary>
 	public abstract class BaseTabBar : UserControl, ITabBar, INotifyPropertyChanged
 	{
+		private static readonly IGeneralSettingsService GeneralSettingsService = Ioc.Default.GetRequiredService<IGeneralSettingsService>();
+
 		protected ITabBarItemContent CurrentSelectedAppInstance;
 
 		public static event EventHandler<ITabBar>? OnLoaded;
@@ -139,10 +141,13 @@ namespace Files.App.UserControls.TabBar
 			await MultitaskingTabsHelpers.MoveTabToNewWindow(((FrameworkElement)sender).DataContext as TabBarItem, this);
 		}
 
-		public void CloseTab(TabBarItem tabItem)
+		public async void CloseTab(TabBarItem tabItem)
 		{
 			if (tabItem is null)
 				return;
+
+			if (Items.Count == 1 && Items.Contains(tabItem) && GeneralSettingsService.OpenHomePageWhenLastTabClosed)
+				await NavigationHelpers.AddNewTabAsync();
 
 			Items.Remove(tabItem);
 			tabItem.Unload();

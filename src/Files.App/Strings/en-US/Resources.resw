@@ -3488,6 +3488,9 @@
   <data name="SettingsLeaveAppRunning" xml:space="preserve">
     <value>Leave app running in the background when the window is closed</value>
   </data>
+  <data name="SettingsOpenHomePageWhenLastTabClosed" xml:space="preserve">
+    <value>Open Home when closing the last tab</value>
+  </data>
   <data name="Blue" xml:space="preserve">
     <value>Blue</value>
     <comment>One of the custom color themes</comment>

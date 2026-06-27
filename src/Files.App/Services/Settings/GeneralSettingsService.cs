@@ -305,6 +305,12 @@ namespace Files.App.Services.Settings
 			set => Set(value);
 		}
 
+		public bool OpenHomePageWhenLastTabClosed
+		{
+			get => Get(true);
+			set => Set(value);
+		}
+
 		public bool ShowSystemTrayIcon
 		{
 			get => Get(true);

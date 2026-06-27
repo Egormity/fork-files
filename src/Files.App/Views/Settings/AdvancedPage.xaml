@@ -111,6 +111,14 @@
 				<ToggleSwitch AutomationProperties.Name="{helpers:ResourceString Name=SettingsLeaveAppRunning}" IsOn="{x:Bind ViewModel.LeaveAppRunning, Mode=TwoWay}" />
 			</wctcontrols:SettingsCard>
 
+			<!--  Open Home Page When Last Tab Closed  -->
+			<wctcontrols:SettingsCard Header="{helpers:ResourceString Name=SettingsOpenHomePageWhenLastTabClosed}">
+				<wctcontrols:SettingsCard.HeaderIcon>
+					<FontIcon Glyph="&#xE80F;" />
+				</wctcontrols:SettingsCard.HeaderIcon>
+				<ToggleSwitch AutomationProperties.Name="{helpers:ResourceString Name=SettingsOpenHomePageWhenLastTabClosed}" IsOn="{x:Bind ViewModel.OpenHomePageWhenLastTabClosed, Mode=TwoWay}" />
+			</wctcontrols:SettingsCard>
+
 			<!--  System Tray Icon  -->
 			<wctcontrols:SettingsCard Header="{helpers:ResourceString Name=ShowSystemTrayIcon}">
 				<wctcontrols:SettingsCard.HeaderIcon>
