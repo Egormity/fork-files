@@ -92,6 +92,11 @@ namespace Files.App
 
 				var userSettingsService = Ioc.Default.GetRequiredService<IUserSettingsService>();
 				var isLeaveAppRunning = userSettingsService.GeneralSettingsService.LeaveAppRunning;
+				if (!isLeaveAppRunning)
+				{
+					userSettingsService.GeneralSettingsService.LeaveAppRunning = true;
+					isLeaveAppRunning = true;
+				}
 
 				if (isStartupTask && !isLeaveAppRunning)
 				{
@@ -199,6 +204,9 @@ namespace Files.App
 			IUserSettingsService userSettingsService = Ioc.Default.GetRequiredService<IUserSettingsService>();
 			StatusCenterViewModel statusCenterViewModel = Ioc.Default.GetRequiredService<StatusCenterViewModel>();
 			ICommandManager commandManager = Ioc.Default.GetRequiredService<ICommandManager>();
+			var shouldLeaveAppRunning = userSettingsService.GeneralSettingsService.LeaveAppRunning &&
+				!AppModel.ForceProcessTermination &&
+				OutputPath is null;
 
 			// A Workaround for the crash (#10110)
 			if (_LastOpenedFlyout?.IsOpen ?? false)
@@ -209,11 +217,14 @@ namespace Files.App
 				return;
 			}
 
-			// Save the current tab list in case it was overwriten by another instance
-			if (userSettingsService.GeneralSettingsService.ContinueLastSessionOnStartUp || userSettingsService.AppSettingsService.RestoreTabsOnStartup)
-				AppLifecycleHelper.SaveSessionTabs();
-			else
-				await commandManager.CloseAllTabs.ExecuteAsync();
+			if (!shouldLeaveAppRunning)
+			{
+				// Save the current tab list in case it was overwriten by another instance
+				if (userSettingsService.GeneralSettingsService.ContinueLastSessionOnStartUp || userSettingsService.AppSettingsService.RestoreTabsOnStartup)
+					AppLifecycleHelper.SaveSessionTabs();
+				else
+					await commandManager.CloseAllTabs.ExecuteAsync();
+			}
 
 			if (OutputPath is not null)
 			{
@@ -233,10 +244,10 @@ namespace Files.App
 			}
 
 			// Continue running the app on the background
-			if (userSettingsService.GeneralSettingsService.LeaveAppRunning &&
-				!AppModel.ForceProcessTermination &&
-				!Process.GetProcessesByName("Files").Any(x => x.Id != Environment.ProcessId))
+			if (shouldLeaveAppRunning)
 			{
+				args.Handled = true;
+
 				// Close open content dialogs
 				UIHelpers.CloseAllDialogs();
 
@@ -245,10 +256,6 @@ namespace Files.App
 
 				// Cache the window instead of closing it
 				MainWindow.Instance.AppWindow.Hide();
-
-				// Close all tabs
-				MainPageViewModel.AppInstances.ForEach(tabItem => tabItem.Unload());
-				MainPageViewModel.AppInstances.Clear();
 
 				// Wait for all properties windows to close
 				await FilePropertiesHelpers.WaitClosingAll();
@@ -277,7 +284,6 @@ namespace Files.App
 
 					if (!AppModel.ForceProcessTermination)
 					{
-						args.Handled = true;
 						_ = AppLifecycleHelper.CheckAppUpdate();
 						return;
 					}
