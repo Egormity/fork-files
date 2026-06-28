@@ -62,6 +62,7 @@ pwsh.exe -NoProfile -Command "& {
 
 For focused C# work, build the affected project first.
 Do not run build commands in parallel.
+After making changes, rebuild and reinstall the app before handing work back, unless the task is documentation-only or you explicitly report why reinstalling was not possible.
 
 ```powershell
 msbuild -restore src/Files.Shared/Files.Shared.csproj -p:Configuration=Debug -p:Platform=x64 -v:quiet -clp:ErrorsOnly
