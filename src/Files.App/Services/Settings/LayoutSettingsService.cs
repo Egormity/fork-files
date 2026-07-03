@@ -295,6 +295,18 @@ namespace Files.App.Services.Settings
 			set => Set(value);
 		}
 
+		public string DetailsViewColumnOrder
+		{
+			get => Get(string.Join(',', ColumnsViewModel.DefaultColumnOrder)) ?? string.Join(',', ColumnsViewModel.DefaultColumnOrder);
+			set => Set(value);
+		}
+
+		public bool UseOptimizedDetailsTreeProjection
+		{
+			get => Get(false);
+			set => Set(value);
+		}
+
 		public DetailsViewSizeKind DetailsViewSize
 		{
 			get => Get(DetailsViewSizeKind.Small);

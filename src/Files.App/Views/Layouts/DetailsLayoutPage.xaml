@@ -570,6 +570,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="NameColumnHeaderGridSplitter"
 								Grid.Column="3"
 								AutomationProperties.Name="NameColumnHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -591,6 +592,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="GitStatusColumnHeaderGridSplitter"
 								Grid.Column="5"
 								AutomationProperties.Name="GitStatusColumnHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -613,6 +615,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="GitLastCommitDateHeaderGridSplitter"
 								Grid.Column="7"
 								AutomationProperties.Name="GitLastCommitDateHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -635,6 +638,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="GitLastCommitMessageHeaderGridSplitter"
 								Grid.Column="9"
 								AutomationProperties.Name="GitLastCommitMessageHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -657,6 +661,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="GitCommitAuthorHeaderGridSplitter"
 								Grid.Column="11"
 								AutomationProperties.Name="GitCommitAuthorHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -679,6 +684,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="GitLastCommitShaHeaderGridSplitter"
 								Grid.Column="13"
 								AutomationProperties.Name="GitLastCommitShaHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -701,6 +707,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="TagColumnHeaderGridSplitter"
 								Grid.Column="15"
 								AutomationProperties.Name="TagColumnHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -723,6 +730,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="PathColumnHeaderGridSplitter"
 								Grid.Column="17"
 								AutomationProperties.Name="PathColumnHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -745,6 +753,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="OriginalPathColumnHeaderGridSplitter"
 								Grid.Column="19"
 								AutomationProperties.Name="OriginalPathColumnHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -767,6 +776,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="DateDeletedColumnHeaderGridSplitter"
 								Grid.Column="21"
 								AutomationProperties.Name="DateDeletedColumnHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -789,6 +799,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="DateModifiedColumnHeaderGridSplitter"
 								Grid.Column="23"
 								AutomationProperties.Name="DateModifiedColumnHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -811,6 +822,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="DateCreatedColumnHeaderGridSplitter"
 								Grid.Column="25"
 								AutomationProperties.Name="DateCreatedColumnHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -833,6 +845,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="ItemTypeColumnHeaderGridSplitter"
 								Grid.Column="27"
 								AutomationProperties.Name="ItemTypeColumnHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -855,6 +868,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="SizeColumnHeaderGridSplitter"
 								Grid.Column="29"
 								AutomationProperties.Name="SizeColumnHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -879,6 +893,7 @@
 
 							<!--  (Divider)  -->
 							<controls:GridSplitter
+								x:Name="StatusColumnHeaderGridSplitter"
 								Grid.Column="31"
 								AutomationProperties.Name="StatusColumnHeaderGridSplitter"
 								DoubleTapped="GridSplitter_DoubleTapped"
@@ -1061,14 +1076,21 @@
 										Padding="10,0,0,0"
 										HorizontalAlignment="Stretch"
 										VerticalAlignment="Center"
+										ToolTipService.ToolTip="{x:Bind AsGitItem.UnmergedGitStatusName, Mode=OneWay}"
 										x:Load="{x:Bind IsGitItem}">
-										<controls:ThemedIcon
-											Width="16"
-											Height="16"
-											HorizontalAlignment="Left"
-											Style="{x:Bind AsGitItem.UnmergedGitStatusIcon, Mode=OneWay}"
-											ToolTipService.ToolTip="{x:Bind AsGitItem.UnmergedGitStatusName, Mode=OneWay}"
-											Visibility="{Binding ColumnsViewModel.GitStatusColumn.Visibility, ElementName=PageRoot, Mode=OneWay}" />
+										<StackPanel
+											Orientation="Horizontal"
+											Spacing="6"
+											Visibility="{Binding ColumnsViewModel.GitStatusColumn.Visibility, ElementName=PageRoot, Mode=OneWay}">
+											<controls:ThemedIcon
+												Width="16"
+												Height="16"
+												HorizontalAlignment="Left"
+												Style="{x:Bind AsGitItem.UnmergedGitStatusIcon, Mode=OneWay}" />
+											<TextBlock
+												Style="{StaticResource ColumnContentTextBlock}"
+												Text="{x:Bind AsGitItem.UnmergedGitStatusName, Mode=OneWay}" />
+										</StackPanel>
 									</Border>
 
 									<!--  Item Git Last Commit Date  -->
@@ -1303,6 +1325,7 @@
 											FontFamily="{ThemeResource ContentControlThemeFontFamily}"
 											FontSize="{StaticResource CaptionTextBlockFontSize}"
 											FontWeight="Normal"
+											Tag="{x:Bind}"
 											Visibility="{x:Bind ShowViewSizeButton, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
 									</Grid>
 
@@ -1327,11 +1350,14 @@
 									<!--  Visual Status Managing  -->
 									<VisualStateManager.VisualStateGroups>
 										<VisualStateGroup x:Name="CheckboxVisibilityStates">
-											<VisualState x:Name="HideCheckbox" />
+											<VisualState x:Name="HideCheckbox">
+												<VisualState.Setters>
+													<Setter Target="SelectionCheckbox.Opacity" Value="0" />
+												</VisualState.Setters>
+											</VisualState>
 											<VisualState x:Name="ShowCheckbox">
 												<VisualState.Setters>
 													<Setter Target="SelectionCheckbox.Opacity" Value="1" />
-													<Setter Target="IconBox.Opacity" Value="0" />
 												</VisualState.Setters>
 											</VisualState>
 										</VisualStateGroup>

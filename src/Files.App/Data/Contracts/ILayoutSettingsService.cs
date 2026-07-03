@@ -1,4 +1,4 @@
-﻿// Copyright (c) Files Community
+// Copyright (c) Files Community
 // Licensed under the MIT License.
 
 namespace Files.App.Data.Contracts
@@ -119,6 +119,16 @@ namespace Files.App.Data.Contracts
 		/// Gets or sets a value indicating whether or not the sync status column should be visible by default.
 		/// </summary>
 		bool ShowSyncStatusColumn { get; set; }
+
+		/// <summary>
+		/// Gets or sets the default order of details view columns after the name column.
+		/// </summary>
+		string DetailsViewColumnOrder { get; set; }
+
+		/// <summary>
+		/// Gets or sets a value indicating whether Details View should use the optimized tree projection.
+		/// </summary>
+		bool UseOptimizedDetailsTreeProjection { get; set; }
 
 		/// <summary>
 		/// Gets or sets a value indicating the width of the git status column

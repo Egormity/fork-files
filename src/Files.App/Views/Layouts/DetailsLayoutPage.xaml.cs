@@ -5,6 +5,7 @@ using CommunityToolkit.WinUI;
 using Files.App.Controls;
 using Files.App.UserControls.Selection;
 using Files.App.Utils.Storage;
+using Files.App.ViewModels.Layouts;
 using Microsoft.Extensions.Logging;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
@@ -12,6 +13,9 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
+using System.Collections.Specialized;
+using System.IO;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
 using Windows.Storage;
 using Windows.System;
@@ -29,17 +33,24 @@ namespace Files.App.Views.Layouts
 
 		private const int TAG_TEXT_BLOCK = 1;
 		private const int TREE_INSERT_CHUNK_SIZE = 100;
+		private const string NAME_COLUMN_ID = "Name";
 
 		// Fields
 
 		private ListedItem? _nextItemToSelect;
+		private DataGridHeader? draggedColumnHeader;
+		private Dictionary<string, DetailsColumn>? detailsColumns;
 		private readonly Dictionary<ListedItem, CancellationTokenSource> treeLoadCancellations = [];
 		private readonly HashSet<string> treeFolderContentProbes = [];
 		private readonly SemaphoreSlim treeFolderContentProbeThrottle = new(2);
 		private CancellationTokenSource? treeRestoreCancellation;
 		private HashSet<string>? pendingExpandedTreePaths;
 		private string? pendingTreeRestorePath;
-		private bool isUpdatingTreeSelection;
+		private bool isUpdatingOptimizedTreeSelection;
+		private bool isResettingOptimizedTreeProjection;
+		private bool isOptimizedTreeRefreshQueued;
+		private bool isDetailsLayoutActive;
+		private Point columnDragStartPoint;
 
 		/// <summary>
 		/// This reference is used to prevent unnecessary icon reloading by only reloading icons when their
@@ -53,6 +64,11 @@ namespace Files.App.Views.Layouts
 		protected override SemanticZoom RootZoom => RootGridZoom;
 
 		public ColumnsViewModel ColumnsViewModel { get; } = new();
+
+		public DetailsTreeController OptimizedTreeController { get; }
+
+		private bool IsOptimizedTreeProjectionEnabled
+			=> UserSettingsService.LayoutSettingsService.UseOptimizedDetailsTreeProjection && !CollectionViewSource.IsSourceGrouped;
 
 		private RelayCommand<string>? UpdateSortOptionsCommand { get; set; }
 
@@ -87,6 +103,7 @@ namespace Files.App.Views.Layouts
 		{
 			InitializeComponent();
 			DataContext = this;
+			OptimizedTreeController = new(DispatcherQueue);
 			var selectionRectangle = RectangleSelection.Create(FileList, SelectionRectangle, FileList_SelectionChanged);
 			selectionRectangle.SelectionStarted += SelectionRectangle_SelectionStarted;
 			selectionRectangle.SelectionEnded += SelectionRectangle_SelectionEnded;
@@ -105,9 +122,230 @@ namespace Files.App.Views.Layouts
 					FolderSettings.DirectorySortDirection = SortDirection.Ascending;
 				}
 			});
+
+			InitializeDetailsColumnReordering();
 		}
 
 		// Methods
+
+		private void InitializeDetailsColumnReordering()
+		{
+			detailsColumns = new()
+			{
+				["GitStatus"] = CreateDetailsColumn(GitStatusColumnDefinition, GitStatusColumnHeaderGridSplitter, GitStatusHeader, "ItemGitStatusTextBlock", ColumnsViewModel.GitStatusColumn),
+				["GitLastCommitDate"] = CreateDetailsColumn(GitLastCommitDateColumnDefinition, GitLastCommitDateHeaderGridSplitter, GitLastCommitDateHeader, "ItemGitLastCommitDateTextBlock", ColumnsViewModel.GitLastCommitDateColumn),
+				["GitLastCommitMessage"] = CreateDetailsColumn(GitLastCommitMessageColumnDefinition, GitLastCommitMessageHeaderGridSplitter, GitLastCommitMessageHeader, "ItemGitLastCommitMessageTextBlock", ColumnsViewModel.GitLastCommitMessageColumn),
+				["GitCommitAuthor"] = CreateDetailsColumn(GitCommitAuthorColumnDefinition, GitCommitAuthorHeaderGridSplitter, GitCommitAuthorHeader, "ItemGitCommitAuthorTextBlock", ColumnsViewModel.GitCommitAuthorColumn),
+				["GitLastCommitSha"] = CreateDetailsColumn(GitLastCommitShaColumnDefinition, GitLastCommitShaHeaderGridSplitter, GitLastCommitShaHeader, "ItemGitLastCommitShaTextBlock", ColumnsViewModel.GitLastCommitShaColumn),
+				["Tag"] = CreateDetailsColumn(Column4, TagColumnHeaderGridSplitter, TagHeader, "ItemTagGrid", ColumnsViewModel.TagColumn),
+				["Path"] = CreateDetailsColumn(Column5, PathColumnHeaderGridSplitter, PathHeader, "ItemPath", ColumnsViewModel.PathColumn),
+				["OriginalPath"] = CreateDetailsColumn(Column6, OriginalPathColumnHeaderGridSplitter, OriginalPathHeader, "ItemOriginalPath", ColumnsViewModel.OriginalPathColumn),
+				["DateDeleted"] = CreateDetailsColumn(Column7, DateDeletedColumnHeaderGridSplitter, DateDeletedHeader, "ItemDateDeleted", ColumnsViewModel.DateDeletedColumn),
+				["DateModified"] = CreateDetailsColumn(Column8, DateModifiedColumnHeaderGridSplitter, DateModifiedHeader, "ItemDateModified", ColumnsViewModel.DateModifiedColumn),
+				["DateCreated"] = CreateDetailsColumn(Column9, DateCreatedColumnHeaderGridSplitter, DateCreatedHeader, "ItemDateCreated", ColumnsViewModel.DateCreatedColumn),
+				["ItemType"] = CreateDetailsColumn(Column10, ItemTypeColumnHeaderGridSplitter, FileTypeHeader, "ItemType", ColumnsViewModel.ItemTypeColumn),
+				["Size"] = CreateDetailsColumn(Column11, SizeColumnHeaderGridSplitter, ItemSizeHeader, "ItemSize", ColumnsViewModel.SizeColumn),
+				["Status"] = CreateDetailsColumn(Column12, StatusColumnHeaderGridSplitter, SyncStatusHeader, "ItemStatus", ColumnsViewModel.StatusColumn),
+			};
+
+			foreach (var (columnId, column) in detailsColumns)
+			{
+				column.Header.CanDrag = true;
+				column.Header.AllowDrop = true;
+				column.Header.Tag = columnId;
+				column.Header.AddHandler(PointerPressedEvent, new PointerEventHandler(ColumnHeader_PointerPressed), true);
+				column.Header.AddHandler(PointerMovedEvent, new PointerEventHandler(ColumnHeader_PointerMoved), true);
+				column.Header.AddHandler(PointerReleasedEvent, new PointerEventHandler(ColumnHeader_PointerReleased), true);
+				column.Header.DragStarting += ColumnHeader_DragStarting;
+				column.Header.AddHandler(DragOverEvent, new DragEventHandler(ColumnHeader_DragOver), true);
+				column.Header.AddHandler(DropEvent, new DragEventHandler(ColumnHeader_Drop), true);
+			}
+		}
+
+		private DetailsColumn CreateDetailsColumn(
+			ColumnDefinition definition,
+			Files.App.Controls.GridSplitter splitter,
+			DataGridHeader header,
+			string itemElementName,
+			DetailsLayoutColumnItem column)
+			=> new(
+				definition,
+				HeaderGrid.ColumnDefinitions[Grid.GetColumn(splitter)],
+				header,
+				splitter,
+				itemElementName,
+				column);
+
+		private void ColumnHeader_PointerPressed(object sender, PointerRoutedEventArgs e)
+		{
+			if (sender is not DataGridHeader header ||
+				header.Tag is not string columnId ||
+				!IsReorderableColumn(columnId) ||
+				!e.GetCurrentPoint(header).Properties.IsLeftButtonPressed)
+			{
+				return;
+			}
+
+			draggedColumnHeader = header;
+			columnDragStartPoint = e.GetCurrentPoint(header).Position;
+		}
+
+		private async void ColumnHeader_PointerMoved(object sender, PointerRoutedEventArgs e)
+		{
+			if (draggedColumnHeader is null ||
+				sender is not DataGridHeader header ||
+				draggedColumnHeader != header ||
+				!e.GetCurrentPoint(header).Properties.IsLeftButtonPressed)
+			{
+				return;
+			}
+
+			var currentPoint = e.GetCurrentPoint(header).Position;
+			if (Math.Abs(currentPoint.X - columnDragStartPoint.X) < 4 &&
+				Math.Abs(currentPoint.Y - columnDragStartPoint.Y) < 4)
+			{
+				return;
+			}
+
+			draggedColumnHeader = null;
+			await header.StartDragAsync(e.GetCurrentPoint(header));
+		}
+
+		private void ColumnHeader_PointerReleased(object sender, PointerRoutedEventArgs e)
+		{
+			draggedColumnHeader = null;
+		}
+
+		private void ColumnHeader_DragStarting(UIElement sender, DragStartingEventArgs e)
+		{
+			if (sender is not FrameworkElement { Tag: string columnId } || !IsReorderableColumn(columnId))
+				return;
+
+			e.Data.Properties.Add("detailsColumnId", columnId);
+			e.AllowedOperations = DataPackageOperation.Move;
+		}
+
+		private void ColumnHeader_DragOver(object sender, DragEventArgs e)
+		{
+			if (!TryGetDraggedColumnId(e, out var sourceColumnId) ||
+				sender is not FrameworkElement { Tag: string targetColumnId } ||
+				sourceColumnId == targetColumnId ||
+				!IsReorderableColumn(targetColumnId))
+			{
+				e.AcceptedOperation = DataPackageOperation.None;
+				return;
+			}
+
+			e.AcceptedOperation = DataPackageOperation.Move;
+			e.DragUIOverride.IsCaptionVisible = true;
+			e.DragUIOverride.Caption = Strings.MoveItemsDialogPrimaryButtonText.GetLocalizedResource();
+		}
+
+		private void ColumnHeader_Drop(object sender, DragEventArgs e)
+		{
+			if (!TryGetDraggedColumnId(e, out var sourceColumnId) ||
+				sender is not FrameworkElement { Tag: string targetColumnId } ||
+				sourceColumnId == targetColumnId ||
+				!IsReorderableColumn(targetColumnId))
+			{
+				return;
+			}
+
+			var orderedColumns = ColumnsViewModel.GetColumnOrder();
+			var sourceIndex = orderedColumns.IndexOf(sourceColumnId);
+			var targetIndex = orderedColumns.IndexOf(targetColumnId);
+
+			if (sourceIndex < 0 || targetIndex < 0)
+				return;
+
+			orderedColumns.RemoveAt(sourceIndex);
+			if (sourceIndex < targetIndex)
+				targetIndex--;
+
+			orderedColumns.Insert(targetIndex, sourceColumnId);
+			ColumnsViewModel.ColumnOrder = string.Join(',', orderedColumns);
+
+			ApplyDetailsColumnOrder();
+			FolderSettings.ColumnsViewModel = ColumnsViewModel;
+		}
+
+		private static bool TryGetDraggedColumnId(DragEventArgs e, out string columnId)
+		{
+			if (e.DataView.Properties.TryGetValue("detailsColumnId", out var value) && value is string id)
+			{
+				columnId = id;
+				return true;
+			}
+
+			columnId = string.Empty;
+			return false;
+		}
+
+		private bool IsReorderableColumn(string columnId)
+			=> detailsColumns?.ContainsKey(columnId) is true;
+
+		private void ApplyDetailsColumnOrder()
+		{
+			if (detailsColumns is null)
+				return;
+
+			ColumnsViewModel.ColumnOrder = ColumnsViewModel.ColumnOrder;
+
+			var columnDefinitions = HeaderGrid.ColumnDefinitions;
+			foreach (var column in detailsColumns.Values)
+			{
+				columnDefinitions.Remove(column.Definition);
+				columnDefinitions.Remove(column.SplitterDefinition);
+			}
+
+			var insertIndex = 4;
+			foreach (var columnId in ColumnsViewModel.GetColumnOrder())
+			{
+				var column = detailsColumns[columnId];
+				columnDefinitions.Insert(insertIndex, column.Definition);
+				columnDefinitions.Insert(insertIndex + 1, column.SplitterDefinition);
+
+				Grid.SetColumn(column.Header, insertIndex);
+				Grid.SetColumn(column.Splitter, insertIndex + 1);
+
+				insertIndex += 2;
+			}
+
+			ApplyDetailsColumnOrderToRealizedItems();
+		}
+
+		private void ApplyDetailsColumnOrderToRealizedItems()
+		{
+			foreach (var item in FileList.Items)
+			{
+				if (FileList.ContainerFromItem(item) is ListViewItem listViewItem &&
+					listViewItem.FindDescendant<UserControl>()?.Content is StackPanel stackPanel)
+				{
+					ApplyDetailsColumnOrder(stackPanel);
+				}
+			}
+		}
+
+		private void ApplyDetailsColumnOrder(StackPanel stackPanel)
+		{
+			if (detailsColumns is null)
+				return;
+
+			var elementsByColumnId = detailsColumns
+				.Select(x => (ColumnId: x.Key, Element: stackPanel.Children.OfType<FrameworkElement>().FirstOrDefault(element => element.Name == x.Value.ItemElementName)))
+				.Where(x => x.Element is not null)
+				.ToDictionary(x => x.ColumnId, x => x.Element!);
+
+			foreach (var element in elementsByColumnId.Values)
+				stackPanel.Children.Remove(element);
+
+			var insertIndex = Math.Min(2, stackPanel.Children.Count);
+			foreach (var columnId in ColumnsViewModel.GetColumnOrder())
+			{
+				if (elementsByColumnId.TryGetValue(columnId, out var element))
+					stackPanel.Children.Insert(insertIndex++, element);
+			}
+		}
 
 		protected override void ItemManipulationModel_ScrollIntoViewInvoked(object? sender, ListedItem e)
 		{
@@ -153,6 +391,7 @@ namespace Files.App.Views.Layouts
 				navArgs.FocusOnNavigation = true;
 
 			base.OnNavigatedTo(eventArgs);
+			isDetailsLayoutActive = true;
 
 			currentIconSize = LayoutSizeKindHelper.GetIconSize(FolderLayoutModes.DetailsView);
 
@@ -178,15 +417,21 @@ namespace Files.App.Views.Layouts
 				ColumnsViewModel.GitLastCommitMessageColumn.Update(FolderSettings.ColumnsViewModel.GitLastCommitMessageColumn);
 				ColumnsViewModel.GitCommitAuthorColumn.Update(FolderSettings.ColumnsViewModel.GitCommitAuthorColumn);
 				ColumnsViewModel.GitLastCommitShaColumn.Update(FolderSettings.ColumnsViewModel.GitLastCommitShaColumn);
+				ColumnsViewModel.ColumnOrder = FolderSettings.ColumnsViewModel.ColumnOrder;
 			}
+
+			ApplyDetailsColumnOrder();
 
 			ParentShellPageInstance.ShellViewModel.EnabledGitProperties = GetEnabledGitProperties(ColumnsViewModel);
 
 			FolderSettings.LayoutModeChangeRequested += FolderSettings_LayoutModeChangeRequested;
 			FolderSettings.SortDirectionPreferenceUpdated += FolderSettings_SortDirectionPreferenceUpdated;
 			FolderSettings.SortOptionPreferenceUpdated += FolderSettings_SortOptionPreferenceUpdated;
+			FolderSettings.SortDirectoriesAlongsideFilesPreferenceUpdated += FolderSettings_SortDirectoriesAlongsideFilesPreferenceUpdated;
+			FolderSettings.SortFilesFirstPreferenceUpdated += FolderSettings_SortFilesFirstPreferenceUpdated;
 			ParentShellPageInstance.ShellViewModel.PageTypeUpdated += FilesystemViewModel_PageTypeUpdated;
 			ParentShellPageInstance.ShellViewModel.ItemLoadStatusChanged += ShellViewModel_ItemLoadStatusChanged;
+			ParentShellPageInstance.ShellViewModel.FilesAndFolders.CollectionChanged += FilesAndFolders_CollectionChanged;
 			UserSettingsService.LayoutSettingsService.PropertyChanged += LayoutSettingsService_PropertyChanged;
 
 			var parameters = (NavigationArguments)eventArgs.Parameter;
@@ -204,18 +449,45 @@ namespace Files.App.Views.Layouts
 			RootGrid_SizeChanged(null, null);
 
 			SetItemContainerStyle();
+			ResetOptimizedTreeProjection();
 		}
 
 		protected override void OnNavigatingFrom(NavigatingCancelEventArgs e)
 		{
 			base.OnNavigatingFrom(e);
+			isDetailsLayoutActive = false;
+			isOptimizedTreeRefreshQueued = false;
 			FolderSettings.LayoutModeChangeRequested -= FolderSettings_LayoutModeChangeRequested;
 			FolderSettings.SortDirectionPreferenceUpdated -= FolderSettings_SortDirectionPreferenceUpdated;
 			FolderSettings.SortOptionPreferenceUpdated -= FolderSettings_SortOptionPreferenceUpdated;
+			FolderSettings.SortDirectoriesAlongsideFilesPreferenceUpdated -= FolderSettings_SortDirectoriesAlongsideFilesPreferenceUpdated;
+			FolderSettings.SortFilesFirstPreferenceUpdated -= FolderSettings_SortFilesFirstPreferenceUpdated;
 			ParentShellPageInstance.ShellViewModel.PageTypeUpdated -= FilesystemViewModel_PageTypeUpdated;
 			ParentShellPageInstance.ShellViewModel.ItemLoadStatusChanged -= ShellViewModel_ItemLoadStatusChanged;
+			ParentShellPageInstance.ShellViewModel.FilesAndFolders.CollectionChanged -= FilesAndFolders_CollectionChanged;
 			UserSettingsService.LayoutSettingsService.PropertyChanged -= LayoutSettingsService_PropertyChanged;
 			CancelTreeRestore();
+			OptimizedTreeController.Clear();
+		}
+
+		private void FilesAndFolders_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+		{
+			if (isResettingOptimizedTreeProjection ||
+				isOptimizedTreeRefreshQueued ||
+				!isDetailsLayoutActive ||
+				!IsOptimizedTreeProjectionEnabled ||
+				ParentShellPageInstance is null)
+			{
+				return;
+			}
+
+			if (OptimizedTreeController.TryApplyRootCollectionChange(e, out var removedItems))
+			{
+				SetOptimizedTreeItemsSelected(removedItems, false);
+				return;
+			}
+
+			QueueOptimizedTreeProjectionRefreshPreservingExpansion();
 		}
 
 		private void ShellViewModel_ItemLoadStatusChanged(object sender, ItemLoadStatusChangedEventArgs e)
@@ -225,11 +497,7 @@ namespace Files.App.Views.Layouts
 
 			if (e.Status is ItemLoadStatusChangedEventArgs.ItemLoadStatus.Starting)
 			{
-				var expandedPaths = ParentShellPageInstance.ShellViewModel.FilesAndFolders
-					.Where(item => item.IsTreeExpanded)
-					.Select(item => item.ItemPath)
-					.Where(path => !string.IsNullOrWhiteSpace(path))
-					.ToHashSet(StringComparer.OrdinalIgnoreCase);
+				var expandedPaths = GetActiveExpandedTreePaths();
 
 				if (expandedPaths.Count == 0)
 					return;
@@ -242,12 +510,167 @@ namespace Files.App.Views.Layouts
 				pendingExpandedTreePaths is { Count: > 0 } expandedPaths &&
 				string.Equals(pendingTreeRestorePath, e.Path, StringComparison.OrdinalIgnoreCase))
 			{
+				ResetOptimizedTreeProjection();
 				pendingExpandedTreePaths = null;
 				pendingTreeRestorePath = null;
 				var restoreCancellation = new CancellationTokenSource();
 				treeRestoreCancellation = restoreCancellation;
 				_ = DispatcherQueue.EnqueueOrInvokeAsync(() => RestoreExpandedTreeNodesAsync(expandedPaths, e.Path!, restoreCancellation.Token));
 			}
+			else if (e.Status is ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete)
+			{
+				ResetOptimizedTreeProjection();
+			}
+		}
+
+		private void ResetOptimizedTreeProjection()
+		{
+			if (ParentShellPageInstance is null)
+				return;
+
+			isResettingOptimizedTreeProjection = true;
+			try
+			{
+				if (CollectionViewSource.IsSourceGrouped)
+				{
+					CancelTreeRestore();
+					var removedItems = OptimizedTreeController.Clear();
+					SetOptimizedTreeItemsSelected(removedItems, false);
+					return;
+				}
+
+				if (UserSettingsService.LayoutSettingsService.UseOptimizedDetailsTreeProjection)
+				{
+					NormalizeLegacyTreeSource();
+					var removedItems = OptimizedTreeController.Reset(ParentShellPageInstance.ShellViewModel.FilesAndFolders);
+					SetOptimizedTreeItemsSelected(removedItems, false);
+				}
+				else
+				{
+					var removedItems = OptimizedTreeController.Clear();
+					SetOptimizedTreeItemsSelected(removedItems, false);
+				}
+			}
+			finally
+			{
+				isResettingOptimizedTreeProjection = false;
+			}
+
+			ApplyOptimizedTreeProjectionSource();
+		}
+
+		private void RefreshOptimizedTreeProjectionPreservingExpansion()
+		{
+			if (!IsOptimizedTreeProjectionEnabled || ParentShellPageInstance is null)
+				return;
+
+			var expandedPaths = OptimizedTreeController.GetExpandedPaths();
+
+			CancelTreeRestore();
+			var workingDirectory = ParentShellPageInstance.ShellViewModel.WorkingDirectory;
+			ResetOptimizedTreeProjection();
+
+			if (expandedPaths.Count == 0)
+				return;
+
+			var restoreCancellation = new CancellationTokenSource();
+			treeRestoreCancellation = restoreCancellation;
+			_ = DispatcherQueue.EnqueueOrInvokeAsync(() => RestoreExpandedTreeNodesAsync(expandedPaths, workingDirectory, restoreCancellation.Token));
+		}
+
+		private void QueueOptimizedTreeProjectionRefreshPreservingExpansion()
+		{
+			if (isOptimizedTreeRefreshQueued ||
+				!isDetailsLayoutActive ||
+				!IsOptimizedTreeProjectionEnabled ||
+				ParentShellPageInstance is null)
+			{
+				return;
+			}
+
+			isOptimizedTreeRefreshQueued = true;
+			_ = DispatcherQueue.EnqueueOrInvokeAsync(() =>
+			{
+				isOptimizedTreeRefreshQueued = false;
+				if (!isDetailsLayoutActive)
+					return;
+
+				RefreshOptimizedTreeProjectionPreservingExpansion();
+			});
+		}
+
+		private void NormalizeLegacyTreeSource()
+		{
+			if (ParentShellPageInstance is null)
+				return;
+
+			var visibleItems = ParentShellPageInstance.ShellViewModel.FilesAndFolders;
+			for (int i = 0; i < visibleItems.Count;)
+			{
+				if (visibleItems[i].TreeDepth == 0)
+				{
+					visibleItems[i].SetTreeNodeState(0, false, false, visibleItems[i].IsTreeKnownEmpty);
+					i++;
+					continue;
+				}
+
+				var startIndex = i;
+				while (i < visibleItems.Count && visibleItems[i].TreeDepth > 0)
+				{
+					FileList.SelectedItems.Remove(visibleItems[i]);
+					i++;
+				}
+
+				visibleItems.RemoveRange(startIndex, i - startIndex);
+				i = startIndex;
+			}
+		}
+
+		private void ApplyOptimizedTreeProjectionSource()
+		{
+			if (ParentShellPageInstance is null || CollectionViewSource.IsSourceGrouped)
+				return;
+
+			var source = UserSettingsService.LayoutSettingsService.UseOptimizedDetailsTreeProjection
+				? OptimizedTreeController.VisibleItems
+				: ParentShellPageInstance.ShellViewModel.FilesAndFolders;
+
+			if (ReferenceEquals(CollectionViewSource.Source, source))
+				return;
+
+			CollectionViewSource = new()
+			{
+				IsSourceGrouped = false,
+				Source = source
+			};
+		}
+
+		protected override void UpdateCollectionViewSource()
+		{
+			base.UpdateCollectionViewSource();
+
+			if (isDetailsLayoutActive)
+				ResetOptimizedTreeProjection();
+		}
+
+		private IEnumerable<ListedItem> EnumerateActiveTreeItems()
+		{
+			if (IsOptimizedTreeProjectionEnabled)
+				return OptimizedTreeController.VisibleItems;
+
+			return ParentShellPageInstance?.ShellViewModel.FilesAndFolders ?? [];
+		}
+
+		private HashSet<string> GetActiveExpandedTreePaths()
+		{
+			if (IsOptimizedTreeProjectionEnabled)
+				return OptimizedTreeController.GetExpandedPaths();
+
+			return EnumerateActiveTreeItems()
+				.Where(item => item.IsTreeExpanded)
+				.Select(item => item.ItemPath)
+				.Where(path => !string.IsNullOrWhiteSpace(path))
+				.ToHashSet(StringComparer.OrdinalIgnoreCase);
 		}
 
 		private async Task RestoreExpandedTreeNodesAsync(IEnumerable<string> expandedPaths, string workingDirectory, CancellationToken cancellationToken)
@@ -263,8 +686,13 @@ namespace Files.App.Views.Layouts
 				foreach (var path in expandedPaths.OrderBy(path => path.Length))
 				{
 					cancellationToken.ThrowIfCancellationRequested();
-					var item = ParentShellPageInstance.ShellViewModel.FilesAndFolders.FirstOrDefault(item => string.Equals(item.ItemPath, path, StringComparison.OrdinalIgnoreCase));
-					if (item is not null)
+					var item = GetActiveTreeItemByPath(path);
+					if (item is null)
+						continue;
+
+					if (IsOptimizedTreeProjectionEnabled)
+						await ExpandOptimizedTreeNodeAsync(item, cancellationToken);
+					else
 						await ExpandTreeNodeAsync(item);
 				}
 			}
@@ -281,16 +709,35 @@ namespace Files.App.Views.Layouts
 			}
 		}
 
+		private ListedItem? GetActiveTreeItemByPath(string path)
+		{
+			if (IsOptimizedTreeProjectionEnabled)
+			{
+				return OptimizedTreeController.TryGetVisibleItemByPath(path, out var item)
+					? item
+					: null;
+			}
+
+			return EnumerateActiveTreeItems().FirstOrDefault(item => string.Equals(item.ItemPath, path, StringComparison.OrdinalIgnoreCase));
+		}
+
 		private void CancelTreeRestore()
 		{
 			treeRestoreCancellation?.Cancel();
 			treeRestoreCancellation?.Dispose();
 			treeRestoreCancellation = null;
+			pendingExpandedTreePaths = null;
+			pendingTreeRestorePath = null;
 		}
 
 		private void LayoutSettingsService_PropertyChanged(object? sender, PropertyChangedEventArgs e)
 		{
-			if (e.PropertyName == nameof(ILayoutSettingsService.DetailsViewSize))
+			if (e.PropertyName == nameof(ILayoutSettingsService.UseOptimizedDetailsTreeProjection))
+			{
+				CancelTreeRestore();
+				ResetOptimizedTreeProjection();
+			}
+			else if (e.PropertyName == nameof(ILayoutSettingsService.DetailsViewSize))
 			{
 				// Get current scroll position
 				var previousOffset = ContentScroller?.VerticalOffset;
@@ -375,11 +822,23 @@ namespace Files.App.Views.Layouts
 		private void FolderSettings_SortOptionPreferenceUpdated(object? sender, SortOption e)
 		{
 			UpdateSortIndicator();
+			QueueOptimizedTreeProjectionRefreshPreservingExpansion();
 		}
 
 		private void FolderSettings_SortDirectionPreferenceUpdated(object? sender, SortDirection e)
 		{
 			UpdateSortIndicator();
+			QueueOptimizedTreeProjectionRefreshPreservingExpansion();
+		}
+
+		private void FolderSettings_SortDirectoriesAlongsideFilesPreferenceUpdated(object? sender, bool e)
+		{
+			QueueOptimizedTreeProjectionRefreshPreservingExpansion();
+		}
+
+		private void FolderSettings_SortFilesFirstPreferenceUpdated(object? sender, bool e)
+		{
+			QueueOptimizedTreeProjectionRefreshPreservingExpansion();
 		}
 
 		private void UpdateSortIndicator()
@@ -446,164 +905,97 @@ namespace Files.App.Views.Layouts
 
 		protected override void OnSelectionChanged(SelectionChangedEventArgs e)
 		{
-			if (isUpdatingTreeSelection)
-				return;
-
 			foreach (var item in e.AddedItems)
 				SetCheckboxSelectionState(item);
 
 			foreach (var item in e.RemovedItems)
 				SetCheckboxSelectionState(item);
 
-			var removedTreeItems = e.RemovedItems.OfType<ListedItem>().ToList();
-			SetTreeItemsSelected(removedTreeItems.SelectMany(GetVisibleTreeAncestors).Distinct().ToList(), false);
-
-			foreach (var item in removedTreeItems)
-				SetTreeDescendantsSelected(item, false);
-
-			var addedTreeItems = e.AddedItems.OfType<ListedItem>().ToList();
-			foreach (var item in addedTreeItems)
-				SetTreeDescendantsSelected(item, true);
-
-			SelectTreeAncestorsWithAllChildrenSelected(addedTreeItems);
+			if (IsOptimizedTreeProjectionEnabled && !isUpdatingOptimizedTreeSelection)
+				UpdateOptimizedTreeSelection(e);
 		}
 
-		private bool IsTreeItemSelected(ListedItem item)
-			=> FileList.SelectedItems.Contains(item);
-
-		private void SetTreeDescendantsSelected(ListedItem item, bool isSelected)
+		private void UpdateOptimizedTreeSelection(SelectionChangedEventArgs e)
 		{
-			if (CollectionViewSource.IsSourceGrouped)
-				return;
-
-			SetTreeItemsSelected(GetVisibleTreeDescendants(item), isSelected);
-		}
-
-		private List<ListedItem> GetVisibleTreeDescendants(ListedItem item)
-		{
-			var visibleItems = ParentShellPageInstance?.ShellViewModel.FilesAndFolders;
-			if (visibleItems is null)
-				return [];
-
-			var parentIndex = visibleItems.IndexOf(item);
-			if (parentIndex < 0)
-				return [];
-
-			var descendants = new List<ListedItem>();
-			for (int i = parentIndex + 1; i < visibleItems.Count && visibleItems[i].TreeDepth > item.TreeDepth; i++)
-				descendants.Add(visibleItems[i]);
-
-			return descendants;
-		}
-
-		private List<ListedItem> GetVisibleTreeAncestors(ListedItem item)
-		{
-			var visibleItems = ParentShellPageInstance?.ShellViewModel.FilesAndFolders;
-			if (visibleItems is null || item.TreeDepth == 0)
-				return [];
-
-			var itemIndex = visibleItems.IndexOf(item);
-			if (itemIndex <= 0)
-				return [];
-
-			var ancestors = new List<ListedItem>();
-			var nextParentDepth = item.TreeDepth - 1;
-			for (int i = itemIndex - 1; i >= 0 && nextParentDepth >= 0; i--)
+			var removedItems = new List<ListedItem>();
+			var itemsToDeselect = new List<ListedItem>();
+			var queuedItemsToDeselect = new HashSet<ListedItem>();
+			foreach (var removedItem in e.RemovedItems)
 			{
-				if (visibleItems[i].TreeDepth == nextParentDepth)
-				{
-					ancestors.Add(visibleItems[i]);
-					nextParentDepth--;
-				}
-			}
-
-			return ancestors;
-		}
-
-		private void SelectTreeAncestorsWithAllChildrenSelected(IReadOnlyList<ListedItem> items)
-		{
-			if (items.Count == 0 || CollectionViewSource.IsSourceGrouped)
-				return;
-
-			var selectedItems = FileList.SelectedItems.OfType<ListedItem>().ToHashSet();
-			var ancestorsToSelect = new List<ListedItem>();
-
-			foreach (var item in items)
-			{
-				foreach (var ancestor in GetVisibleTreeAncestors(item))
-				{
-					if (selectedItems.Contains(ancestor))
-						continue;
-
-					if (!AreVisibleTreeChildrenSelected(ancestor, selectedItems))
-						break;
-
-					ancestorsToSelect.Add(ancestor);
-					selectedItems.Add(ancestor);
-				}
-			}
-
-			SetTreeItemsSelected(ancestorsToSelect.Distinct().ToList(), true);
-		}
-
-		private bool AreVisibleTreeChildrenSelected(ListedItem parent, ISet<ListedItem> selectedItems)
-		{
-			var visibleItems = ParentShellPageInstance?.ShellViewModel.FilesAndFolders;
-			if (visibleItems is null)
-				return false;
-
-			var parentIndex = visibleItems.IndexOf(parent);
-			if (parentIndex < 0)
-				return false;
-
-			var childDepth = parent.TreeDepth + 1;
-			var hasChildren = false;
-			for (int i = parentIndex + 1; i < visibleItems.Count && visibleItems[i].TreeDepth > parent.TreeDepth; i++)
-			{
-				if (visibleItems[i].TreeDepth != childDepth)
+				if (removedItem is not ListedItem item)
 					continue;
 
-				hasChildren = true;
-				if (!selectedItems.Contains(visibleItems[i]))
-					return false;
+				removedItems.Add(item);
+
+				OptimizedTreeController.AddVisibleAncestors(item, itemsToDeselect, queuedItemsToDeselect);
+				OptimizedTreeController.AddVisibleDescendants(item, itemsToDeselect, queuedItemsToDeselect);
 			}
 
-			return hasChildren;
+			SetOptimizedTreeItemsSelected(itemsToDeselect, false);
+
+			var addedItems = new List<ListedItem>();
+			var itemsToSelect = new List<ListedItem>();
+			var queuedItemsToSelect = new HashSet<ListedItem>();
+			foreach (var addedItem in e.AddedItems)
+			{
+				if (addedItem is not ListedItem item)
+					continue;
+
+				addedItems.Add(item);
+
+				OptimizedTreeController.AddVisibleDescendants(item, itemsToSelect, queuedItemsToSelect);
+			}
+
+			SetOptimizedTreeItemsSelected(itemsToSelect, true);
+
+			SelectOptimizedTreeAncestorsWithAllChildrenSelected(addedItems);
 		}
 
-		private void SetTreeItemsSelected(IReadOnlyList<ListedItem> items, bool isSelected)
+		private void SelectOptimizedTreeAncestorsWithAllChildrenSelected(IReadOnlyList<ListedItem> items)
 		{
 			if (items.Count == 0)
 				return;
 
-			isUpdatingTreeSelection = true;
+			var selectedItems = FileList.SelectedItems.OfType<ListedItem>().ToHashSet();
+			SetOptimizedTreeItemsSelected(OptimizedTreeController.GetAncestorsWithAllChildrenSelected(items, selectedItems), true);
+		}
+
+		private void SetOptimizedTreeItemsSelected(IReadOnlyList<ListedItem> items, bool isSelected)
+		{
+			if (items.Count == 0)
+				return;
+
+			isUpdatingOptimizedTreeSelection = true;
 			FileList.SelectionChanged -= FileList_SelectionChanged;
+			var selectedItems = FileList.SelectedItems.OfType<ListedItem>().ToHashSet();
+			var selectionChanged = false;
 
 			try
 			{
 				foreach (var item in items)
 				{
-					if (isSelected)
+					if (isSelected && selectedItems.Add(item))
 					{
-						if (!FileList.SelectedItems.Contains(item))
-							FileList.SelectedItems.Add(item);
+						FileList.SelectedItems.Add(item);
+						SetCheckboxSelectionState(item);
+						selectionChanged = true;
 					}
-					else
+					else if (!isSelected && selectedItems.Remove(item))
 					{
 						FileList.SelectedItems.Remove(item);
+						SetCheckboxSelectionState(item);
+						selectionChanged = true;
 					}
 				}
 			}
 			finally
 			{
 				FileList.SelectionChanged += FileList_SelectionChanged;
-				isUpdatingTreeSelection = false;
+				isUpdatingOptimizedTreeSelection = false;
 			}
 
-			FileList_SelectionChanged(FileList, null);
-
-			foreach (var item in items)
-				SetCheckboxSelectionState(item);
+			if (selectionChanged)
+				FileList_SelectionChanged(FileList, null);
 		}
 
 		override public void StartRenameItem()
@@ -778,10 +1170,47 @@ namespace Files.App.Views.Layouts
 
 		private async Task ToggleTreeNodeAsync(ListedItem item)
 		{
+			if (IsOptimizedTreeProjectionEnabled)
+			{
+				await ToggleOptimizedTreeNodeAsync(item);
+				return;
+			}
+
 			if (item.IsTreeExpanded)
 				CollapseTreeNode(item);
 			else
 				await ExpandTreeNodeAsync(item);
+		}
+
+		private async Task ToggleOptimizedTreeNodeAsync(ListedItem item)
+		{
+			if (item.IsTreeExpanded)
+				CollapseOptimizedTreeNode(item);
+			else
+				await ExpandOptimizedTreeNodeAsync(item);
+		}
+
+		private async Task ExpandOptimizedTreeNodeAsync(ListedItem item, CancellationToken cancellationToken = default)
+		{
+			if (ParentShellPageInstance is null || CollectionViewSource.IsSourceGrouped)
+				return;
+
+			try
+			{
+				var insertedItems = await OptimizedTreeController.ExpandAsync(item, async (folder, token) => await EnumerateTreeChildrenAsync(folder, token, false), cancellationToken);
+				if (FileList.SelectedItems.Contains(item))
+					SetOptimizedTreeItemsSelected(insertedItems, true);
+			}
+			catch (Exception ex)
+			{
+				App.Logger.LogWarning(ex, "Error expanding optimized tree folder.");
+			}
+		}
+
+		private void CollapseOptimizedTreeNode(ListedItem item)
+		{
+			var removedItems = OptimizedTreeController.Collapse(item);
+			SetOptimizedTreeItemsSelected(removedItems, false);
 		}
 
 		private async Task ExpandTreeNodeAsync(ListedItem item)
@@ -823,9 +1252,6 @@ namespace Files.App.Views.Layouts
 
 				item.IsTreeExpanded = true;
 				await InsertTreeChildrenAsync(visibleItems, insertIndex + 1, children, cancellationTokenSource.Token);
-
-				if (IsTreeItemSelected(item))
-					SetTreeItemsSelected(children, true);
 			}
 			catch (OperationCanceledException)
 			{
@@ -844,10 +1270,21 @@ namespace Files.App.Views.Layouts
 			}
 		}
 
-		private async Task<List<ListedItem>> EnumerateTreeChildrenAsync(ListedItem item, CancellationToken cancellationToken)
+		private async Task<List<ListedItem>> EnumerateTreeChildrenAsync(ListedItem item, CancellationToken cancellationToken, bool preloadIcons = true)
 		{
 			if (ParentShellPageInstance is null)
 				return [];
+
+			var sortOption = FolderSettings.DirectorySortOption;
+			var sortDirection = FolderSettings.DirectorySortDirection;
+			var sortDirectoriesAlongsideFiles = FolderSettings.SortDirectoriesAlongsideFiles;
+			var sortFilesFirst = FolderSettings.SortFilesFirst;
+
+			if (!preloadIcons &&
+				await TryEnumerateTreeChildrenWithWin32Async(item.ItemPath, sortOption, sortDirection, sortDirectoriesAlongsideFiles, sortFilesFirst, cancellationToken) is { } win32Children)
+			{
+				return win32Children;
+			}
 
 			var folderResult = await ParentShellPageInstance.ShellViewModel.GetFolderWithPathFromPathAsync(item.ItemPath, cancellationToken);
 			if (!folderResult || folderResult.Result?.Item is null)
@@ -858,15 +1295,109 @@ namespace Files.App.Views.Layouts
 				folderResult.Result,
 				cancellationToken,
 				-1,
-				intermediateAction: null);
+				intermediateAction: null,
+				preloadIcons: preloadIcons);
+
+			if (!preloadIcons)
+				return await SortTreeChildrenAsync(children, sortOption, sortDirection, sortDirectoriesAlongsideFiles, sortFilesFirst, cancellationToken);
 
 			return SortingHelper.OrderFileList(
 				children,
-				FolderSettings.DirectorySortOption,
-				FolderSettings.DirectorySortDirection,
-				FolderSettings.SortDirectoriesAlongsideFiles,
-				FolderSettings.SortFilesFirst).ToList();
+				sortOption,
+				sortDirection,
+				sortDirectoriesAlongsideFiles,
+				sortFilesFirst).ToList();
 		}
+
+		private async Task<List<ListedItem>?> TryEnumerateTreeChildrenWithWin32Async(
+			string path,
+			SortOption sortOption,
+			SortDirection sortDirection,
+			bool sortDirectoriesAlongsideFiles,
+			bool sortFilesFirst,
+			CancellationToken cancellationToken)
+		{
+			if (string.IsNullOrWhiteSpace(path))
+				return null;
+
+			try
+			{
+				var children = await Task.Run(async () =>
+				{
+					var findInfoLevel = Win32PInvoke.FINDEX_INFO_LEVELS.FindExInfoBasic;
+					var additionalFlags = Win32PInvoke.FIND_FIRST_EX_LARGE_FETCH;
+					var hFile = Win32PInvoke.FindFirstFileExFromApp(
+						path + Path.DirectorySeparatorChar + "*.*",
+						findInfoLevel,
+						out Win32PInvoke.WIN32_FIND_DATA findData,
+						Win32PInvoke.FINDEX_SEARCH_OPS.FindExSearchNameMatch,
+						IntPtr.Zero,
+						additionalFlags);
+
+					if (hFile == IntPtr.Zero || hFile.ToInt64() == -1)
+						return null;
+
+					var children = await Win32StorageEnumerator.ListEntries(
+						path,
+						hFile,
+						findData,
+						cancellationToken,
+						-1,
+						intermediateAction: null,
+						preloadIcons: false);
+
+					cancellationToken.ThrowIfCancellationRequested();
+
+					var sortedChildren = SortingHelper.OrderFileList(
+						children,
+						sortOption,
+						sortDirection,
+						sortDirectoriesAlongsideFiles,
+						sortFilesFirst).ToList();
+
+					cancellationToken.ThrowIfCancellationRequested();
+
+					return sortedChildren;
+				}, cancellationToken);
+
+				if (children is null)
+					return null;
+
+				return children;
+			}
+			catch (OperationCanceledException)
+			{
+				throw;
+			}
+			catch (Exception ex)
+			{
+				App.Logger.LogWarning(ex, "Error enumerating optimized tree folder with Win32.");
+				return null;
+			}
+		}
+
+		private static Task<List<ListedItem>> SortTreeChildrenAsync(
+			List<ListedItem> children,
+			SortOption sortOption,
+			SortDirection sortDirection,
+			bool sortDirectoriesAlongsideFiles,
+			bool sortFilesFirst,
+			CancellationToken cancellationToken)
+			=> Task.Run(() =>
+			{
+				cancellationToken.ThrowIfCancellationRequested();
+
+				var sortedChildren = SortingHelper.OrderFileList(
+					children,
+					sortOption,
+					sortDirection,
+					sortDirectoriesAlongsideFiles,
+					sortFilesFirst).ToList();
+
+				cancellationToken.ThrowIfCancellationRequested();
+
+				return sortedChildren;
+			}, cancellationToken);
 
 		private async Task InsertTreeChildrenAsync(BulkConcurrentObservableCollection<ListedItem> visibleItems, int insertIndex, List<ListedItem> children, CancellationToken cancellationToken)
 		{
@@ -929,6 +1460,9 @@ namespace Files.App.Views.Layouts
 			if (FileList.SelectedItem is not ListedItem item || !item.IsExpandableTreeFolder)
 				return false;
 
+			if (IsOptimizedTreeProjectionEnabled)
+				return await TryHandleOptimizedTreeRightKeyAsync(item);
+
 			if (!item.IsTreeExpanded)
 			{
 				await ExpandTreeNodeAsync(item);
@@ -948,10 +1482,27 @@ namespace Files.App.Views.Layouts
 			return true;
 		}
 
+		private async Task<bool> TryHandleOptimizedTreeRightKeyAsync(ListedItem item)
+		{
+			if (!item.IsTreeExpanded)
+			{
+				await ExpandOptimizedTreeNodeAsync(item);
+				return true;
+			}
+
+			if (OptimizedTreeController.TryGetNextVisibleDescendant(item, out var descendant))
+				SelectTreeItem(descendant);
+
+			return true;
+		}
+
 		private bool TryHandleTreeLeftKey()
 		{
 			if (FileList.SelectedItem is not ListedItem item)
 				return false;
+
+			if (IsOptimizedTreeProjectionEnabled)
+				return TryHandleOptimizedTreeLeftKey(item);
 
 			if (item.IsTreeExpanded)
 			{
@@ -971,6 +1522,23 @@ namespace Files.App.Views.Layouts
 					SelectTreeItem(visibleItems[i]);
 					return true;
 				}
+			}
+
+			return false;
+		}
+
+		private bool TryHandleOptimizedTreeLeftKey(ListedItem item)
+		{
+			if (item.IsTreeExpanded)
+			{
+				CollapseOptimizedTreeNode(item);
+				return true;
+			}
+
+			if (OptimizedTreeController.TryGetParent(item, out var parent))
+			{
+				SelectTreeItem(parent);
+				return true;
 			}
 
 			return false;
@@ -1086,16 +1654,8 @@ namespace Files.App.Views.Layouts
 
 		private async Task OpenItem(ListedItem item)
 		{
-			if (!Commands.OpenItem.IsExecutable)
-			{
-				// Fallback if the command is not executable. It occurs only when search is performed from the columns view.
-				var itemType = item.PrimaryItemAttribute == StorageItemTypes.Folder ? FilesystemItemType.Directory : FilesystemItemType.File;
-				await NavigationHelpers.OpenPath(item.ItemPath, ParentShellPageInstance, itemType);
-			}
-			else
-			{
-				await Commands.OpenItem.ExecuteAsync();
-			}
+			var itemType = item.PrimaryItemAttribute == StorageItemTypes.Folder ? FilesystemItemType.Directory : FilesystemItemType.File;
+			await NavigationHelpers.OpenPath(item.ItemPath, ParentShellPageInstance, itemType);
 		}
 
 		private async void FileList_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
@@ -1134,6 +1694,9 @@ namespace Files.App.Views.Layouts
 				item = VisualTreeHelper.GetParent(item);
 			if (item is ListViewItem itemContainer)
 				itemContainer.ContextFlyout = ItemContextMenuFlyout;
+
+			if (sender is StackPanel stackPanel)
+				ApplyDetailsColumnOrder(stackPanel);
 		}
 
 		private void Grid_PointerPressed(object sender, PointerRoutedEventArgs e)
@@ -1208,8 +1771,9 @@ namespace Files.App.Views.Layouts
 
 		private void GridSplitter_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
 		{
-			var columnToResize = Grid.GetColumn(sender as Files.App.Controls.GridSplitter) / 2 + 1;
-			ResizeColumnToFit(columnToResize);
+			var columnId = GetColumnId(sender as Files.App.Controls.GridSplitter);
+			if (columnId is not null)
+				ResizeColumnToFit(columnId);
 
 			e.Handled = true;
 		}
@@ -1228,25 +1792,50 @@ namespace Files.App.Views.Layouts
 
 		private void ResizeColumnToFit(int columnToResize)
 		{
+			var columnId = columnToResize switch
+			{
+				2 => NAME_COLUMN_ID,
+				3 => "GitStatus",
+				4 => "GitLastCommitDate",
+				5 => "GitLastCommitMessage",
+				6 => "GitCommitAuthor",
+				7 => "GitLastCommitSha",
+				8 => "Tag",
+				9 => "Path",
+				10 => "OriginalPath",
+				11 => "DateDeleted",
+				12 => "DateModified",
+				13 => "DateCreated",
+				14 => "ItemType",
+				15 => "Size",
+				16 => "Status",
+				_ => null,
+			};
+
+			if (columnId is not null)
+				ResizeColumnToFit(columnId);
+		}
+
+		private void ResizeColumnToFit(string columnId)
+		{
 			if (!FileList.Items.Any())
 				return;
 
-			var maxItemLength = columnToResize switch
+			var maxItemLength = columnId switch
 			{
-				1 => 40, // Check all items columns
-				2 => FileList.Items.Cast<ListedItem>().Select(x => x.Name?.Length ?? 0).Max(), // file name column
-				4 => FileList.Items.Cast<ListedItem>().Select(x => (x as IGitItem)?.GitLastCommitDateHumanized?.Length ?? 0).Max(), // git
-				5 => FileList.Items.Cast<ListedItem>().Select(x => (x as IGitItem)?.GitLastCommitMessage?.Length ?? 0).Max(), // git
-				6 => FileList.Items.Cast<ListedItem>().Select(x => (x as IGitItem)?.GitLastCommitAuthor?.Length ?? 0).Max(), // git
-				7 => FileList.Items.Cast<ListedItem>().Select(x => (x as IGitItem)?.GitLastCommitSha?.Length ?? 0).Max(), // git
-				8 => FileList.Items.Cast<ListedItem>().Select(x => x.FileTagsUI?.Sum(x => x?.Name?.Length ?? 0) ?? 0).Max(), // file tag column
-				9 => FileList.Items.Cast<ListedItem>().Select(x => x.ItemPath?.Length ?? 0).Max(), // path column
-				10 => FileList.Items.Cast<ListedItem>().Select(x => (x as RecycleBinItem)?.ItemOriginalPath?.Length ?? 0).Max(), // original path column
-				11 => FileList.Items.Cast<ListedItem>().Select(x => (x as RecycleBinItem)?.ItemDateDeleted?.Length ?? 0).Max(), // date deleted column
-				12 => FileList.Items.Cast<ListedItem>().Select(x => x.ItemDateModified?.Length ?? 0).Max(), // date modified column
-				13 => FileList.Items.Cast<ListedItem>().Select(x => x.ItemDateCreated?.Length ?? 0).Max(), // date created column
-				14 => FileList.Items.Cast<ListedItem>().Select(x => x.ItemType?.Length ?? 0).Max(), // item type column
-				15 => FileList.Items.Cast<ListedItem>().Select(x => x.FileSize?.Length ?? 0).Max(), // item size column
+				NAME_COLUMN_ID => FileList.Items.Cast<ListedItem>().Select(x => x.Name?.Length ?? 0).Max(),
+				"GitLastCommitDate" => FileList.Items.Cast<ListedItem>().Select(x => (x as IGitItem)?.GitLastCommitDateHumanized?.Length ?? 0).Max(),
+				"GitLastCommitMessage" => FileList.Items.Cast<ListedItem>().Select(x => (x as IGitItem)?.GitLastCommitMessage?.Length ?? 0).Max(),
+				"GitCommitAuthor" => FileList.Items.Cast<ListedItem>().Select(x => (x as IGitItem)?.GitLastCommitAuthor?.Length ?? 0).Max(),
+				"GitLastCommitSha" => FileList.Items.Cast<ListedItem>().Select(x => (x as IGitItem)?.GitLastCommitSha?.Length ?? 0).Max(),
+				"Tag" => FileList.Items.Cast<ListedItem>().Select(x => x.FileTagsUI?.Sum(x => x?.Name?.Length ?? 0) ?? 0).Max(),
+				"Path" => FileList.Items.Cast<ListedItem>().Select(x => x.ItemPath?.Length ?? 0).Max(),
+				"OriginalPath" => FileList.Items.Cast<ListedItem>().Select(x => (x as RecycleBinItem)?.ItemOriginalPath?.Length ?? 0).Max(),
+				"DateDeleted" => FileList.Items.Cast<ListedItem>().Select(x => (x as RecycleBinItem)?.ItemDateDeleted?.Length ?? 0).Max(),
+				"DateModified" => FileList.Items.Cast<ListedItem>().Select(x => x.ItemDateModified?.Length ?? 0).Max(),
+				"DateCreated" => FileList.Items.Cast<ListedItem>().Select(x => x.ItemDateCreated?.Length ?? 0).Max(),
+				"ItemType" => FileList.Items.Cast<ListedItem>().Select(x => x.ItemType?.Length ?? 0).Max(),
+				"Size" => FileList.Items.Cast<ListedItem>().Select(x => x.FileSize?.Length ?? 0).Max(),
 				_ => 20 // cloud status column
 			};
 
@@ -1255,30 +1844,30 @@ namespace Files.App.Views.Layouts
 			if (maxItemLength == 0)
 				return;
 
-			var columnSizeToFit = MeasureColumnEstimate(columnToResize, 5, maxItemLength);
+			var columnSizeToFit = MeasureColumnEstimate(columnId, 5, maxItemLength);
 
 			if (columnSizeToFit > 1)
 			{
-				var column = columnToResize switch
+				var column = columnId switch
 				{
-					2 => ColumnsViewModel.NameColumn,
-					3 => ColumnsViewModel.GitStatusColumn,
-					4 => ColumnsViewModel.GitLastCommitDateColumn,
-					5 => ColumnsViewModel.GitLastCommitMessageColumn,
-					6 => ColumnsViewModel.GitCommitAuthorColumn,
-					7 => ColumnsViewModel.GitLastCommitShaColumn,
-					8 => ColumnsViewModel.TagColumn,
-					9 => ColumnsViewModel.PathColumn,
-					10 => ColumnsViewModel.OriginalPathColumn,
-					11 => ColumnsViewModel.DateDeletedColumn,
-					12 => ColumnsViewModel.DateModifiedColumn,
-					13 => ColumnsViewModel.DateCreatedColumn,
-					14 => ColumnsViewModel.ItemTypeColumn,
-					15 => ColumnsViewModel.SizeColumn,
+					NAME_COLUMN_ID => ColumnsViewModel.NameColumn,
+					"GitStatus" => ColumnsViewModel.GitStatusColumn,
+					"GitLastCommitDate" => ColumnsViewModel.GitLastCommitDateColumn,
+					"GitLastCommitMessage" => ColumnsViewModel.GitLastCommitMessageColumn,
+					"GitCommitAuthor" => ColumnsViewModel.GitCommitAuthorColumn,
+					"GitLastCommitSha" => ColumnsViewModel.GitLastCommitShaColumn,
+					"Tag" => ColumnsViewModel.TagColumn,
+					"Path" => ColumnsViewModel.PathColumn,
+					"OriginalPath" => ColumnsViewModel.OriginalPathColumn,
+					"DateDeleted" => ColumnsViewModel.DateDeletedColumn,
+					"DateModified" => ColumnsViewModel.DateModifiedColumn,
+					"DateCreated" => ColumnsViewModel.DateCreatedColumn,
+					"ItemType" => ColumnsViewModel.ItemTypeColumn,
+					"Size" => ColumnsViewModel.SizeColumn,
 					_ => ColumnsViewModel.StatusColumn
 				};
 
-				if (columnToResize == 2) // file name column
+				if (columnId == NAME_COLUMN_ID)
 					columnSizeToFit += 20;
 
 				var minFitLength = Math.Max(columnSizeToFit, column.NormalMinLength);
@@ -1290,22 +1879,33 @@ namespace Files.App.Views.Layouts
 			FolderSettings.ColumnsViewModel = ColumnsViewModel;
 		}
 
-		private double MeasureColumnEstimate(int columnIndex, int measureItemsCount, int maxItemLength)
+		private string? GetColumnId(Files.App.Controls.GridSplitter? splitter)
 		{
-			if (columnIndex == 15) // sync status
-				return maxItemLength;
+			if (splitter is null)
+				return null;
 
-			if (columnIndex == 8) // file tag
-				return MeasureTagColumnEstimate(columnIndex);
+			if (splitter == NameColumnHeaderGridSplitter)
+				return NAME_COLUMN_ID;
 
-			return MeasureTextColumnEstimate(columnIndex, measureItemsCount, maxItemLength);
+			return detailsColumns?.FirstOrDefault(x => x.Value.Splitter == splitter).Key;
 		}
 
-		private double MeasureTagColumnEstimate(int columnIndex)
+		private double MeasureColumnEstimate(string columnId, int measureItemsCount, int maxItemLength)
+		{
+			if (columnId == "Status")
+				return maxItemLength;
+
+			if (columnId == "Tag")
+				return MeasureTagColumnEstimate(columnId);
+
+			return MeasureTextColumnEstimate(columnId, measureItemsCount, maxItemLength);
+		}
+
+		private double MeasureTagColumnEstimate(string columnId)
 		{
 			var grids = DependencyObjectHelpers
 				.FindChildren<Grid>(FileList.ItemsPanelRoot)
-				.Where(grid => IsCorrectColumn(grid, columnIndex));
+				.Where(grid => IsCorrectColumn(grid, columnId));
 
 			// Get the list of stack panels with the most letters
 			var stackPanels = grids
@@ -1327,11 +1927,11 @@ namespace Files.App.Views.Layouts
 			return mesuredSize;
 		}
 
-		private double MeasureTextColumnEstimate(int columnIndex, int measureItemsCount, int maxItemLength)
+		private double MeasureTextColumnEstimate(string columnId, int measureItemsCount, int maxItemLength)
 		{
 			var tbs = DependencyObjectHelpers
 				.FindChildren<TextBlock>(FileList.ItemsPanelRoot)
-				.Where(tb => IsCorrectColumn(tb, columnIndex));
+				.Where(tb => IsCorrectColumn(tb, columnId));
 
 			// heuristic: usually, text with more letters are wider than shorter text with wider letters
 			// with this, we can calculate avg width using longest text(s) to avoid overshooting the width
@@ -1355,29 +1955,29 @@ namespace Files.App.Views.Layouts
 			return weightedAvg * maxItemLength;
 		}
 
-		private bool IsCorrectColumn(FrameworkElement element, int columnIndex)
+		private bool IsCorrectColumn(FrameworkElement element, string columnId)
 		{
-			int columnIndexFromName = element.Name switch
+			string? columnIdFromName = element.Name switch
 			{
-				"ItemName" => 2,
-				"ItemGitStatusTextBlock" => 3,
-				"ItemGitLastCommitDateTextBlock" => 4,
-				"ItemGitLastCommitMessageTextBlock" => 5,
-				"ItemGitCommitAuthorTextBlock" => 6,
-				"ItemGitLastCommitShaTextBlock" => 7,
-				"ItemTagGrid" => 8,
-				"ItemPath" => 9,
-				"ItemOriginalPath" => 10,
-				"ItemDateDeleted" => 11,
-				"ItemDateModified" => 12,
-				"ItemDateCreated" => 13,
-				"ItemType" => 14,
-				"ItemSize" => 15,
-				"ItemStatus" => 16,
-				_ => -1,
+				"ItemName" => NAME_COLUMN_ID,
+				"ItemGitStatusTextBlock" => "GitStatus",
+				"ItemGitLastCommitDateTextBlock" => "GitLastCommitDate",
+				"ItemGitLastCommitMessageTextBlock" => "GitLastCommitMessage",
+				"ItemGitCommitAuthorTextBlock" => "GitCommitAuthor",
+				"ItemGitLastCommitShaTextBlock" => "GitLastCommitSha",
+				"ItemTagGrid" => "Tag",
+				"ItemPath" => "Path",
+				"ItemOriginalPath" => "OriginalPath",
+				"ItemDateDeleted" => "DateDeleted",
+				"ItemDateModified" => "DateModified",
+				"ItemDateCreated" => "DateCreated",
+				"ItemType" => "ItemType",
+				"ItemSize" => "Size",
+				"ItemStatus" => "Status",
+				_ => null,
 			};
 
-			return columnIndexFromName != -1 && columnIndexFromName == columnIndex;
+			return columnIdFromName == columnId;
 		}
 
 		private void FileList_Loaded(object sender, RoutedEventArgs e)
@@ -1445,6 +2045,9 @@ namespace Files.App.Views.Layouts
 
 		private void QueueTreeFolderEmptyProbe(ListedItem? item)
 		{
+			if (IsOptimizedTreeProjectionEnabled)
+				return;
+
 			if (item is null ||
 				item.TreeDepth > 0 ||
 				!item.IsExpandableTreeFolder ||
@@ -1569,14 +2172,16 @@ namespace Files.App.Views.Layouts
 		{
 			if (sender is ListViewItem control && control.FindDescendant<UserControl>() is UserControl userControl)
 			{
-				// Handle visual states
-				// Show checkboxes when items are selected (as long as the setting is enabled)
-				// Show checkboxes when hovering of the thumbnail (regardless of the setting to hide them)
-				if (UserSettingsService.FoldersSettingsService.ShowCheckboxesWhenSelectingItems && control.IsSelected
-					|| isPointerOver)
-					VisualStateManager.GoToState(userControl, "ShowCheckbox", true);
-				else
-					VisualStateManager.GoToState(userControl, "HideCheckbox", true);
+				var showCheckbox = UserSettingsService.FoldersSettingsService.ShowCheckboxesWhenSelectingItems &&
+					(control.IsSelected || isPointerOver);
+
+				VisualStateManager.GoToState(userControl, showCheckbox ? "ShowCheckbox" : "HideCheckbox", true);
+
+				if (control.FindDescendant("SelectionCheckbox") is CheckBox checkbox)
+					checkbox.Opacity = showCheckbox ? 1 : 0;
+
+				if (control.FindDescendant("IconBox") is FrameworkElement iconBox)
+					iconBox.Opacity = showCheckbox ? 0 : (control.DataContext as ListedItem)?.Opacity ?? 1;
 			}
 		}
 
@@ -1599,7 +2204,11 @@ namespace Files.App.Views.Layouts
 
 		private async void ViewSizeButton_Click(object sender, RoutedEventArgs e)
 		{
-			if (sender is not FrameworkElement { DataContext: ListedItem item })
+			if (sender is not FrameworkElement frameworkElement)
+				return;
+
+			var item = frameworkElement.Tag as ListedItem ?? frameworkElement.DataContext as ListedItem;
+			if (item is null)
 				return;
 
 			item.IsCalculatingSize = true;
@@ -1647,5 +2256,13 @@ namespace Files.App.Views.Layouts
 				(false, false) => GitProperties.None
 			};
 		}
+
+		private sealed record DetailsColumn(
+			ColumnDefinition Definition,
+			ColumnDefinition SplitterDefinition,
+			DataGridHeader Header,
+			Files.App.Controls.GridSplitter Splitter,
+			string ItemElementName,
+			DetailsLayoutColumnItem Column);
 	}
 }

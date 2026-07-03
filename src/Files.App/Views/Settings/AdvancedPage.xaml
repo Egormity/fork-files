@@ -207,6 +207,18 @@
 				</wctcontrols:SettingsExpander.Items>
 			</wctcontrols:SettingsExpander>
 
+			<!--  Optimized Details View tree projection  -->
+			<wctcontrols:SettingsCard
+				x:Name="OptimizedDetailsTreeProjectionSetting"
+				x:Load="{x:Bind ViewModel.IsAppEnvironmentDev}"
+				Description="{helpers:ResourceString Name=UseOptimizedDetailsTreeProjectionDescription}"
+				Header="{helpers:ResourceString Name=UseOptimizedDetailsTreeProjection}">
+				<wctcontrols:SettingsCard.HeaderIcon>
+					<FontIcon Glyph="&#xE8B3;" />
+				</wctcontrols:SettingsCard.HeaderIcon>
+				<ToggleSwitch AutomationProperties.Name="{helpers:ResourceString Name=UseOptimizedDetailsTreeProjection}" IsOn="{x:Bind ViewModel.UseOptimizedDetailsTreeProjection, Mode=TwoWay}" />
+			</wctcontrols:SettingsCard>
+
 			<!--  Flatten options  -->
 			<wctcontrols:SettingsCard Description="{helpers:ResourceString Name=ShowFlattenOptionsDescription}" Header="{helpers:ResourceString Name=ShowFlattenOptions}">
 				<wctcontrols:SettingsCard.HeaderIcon>

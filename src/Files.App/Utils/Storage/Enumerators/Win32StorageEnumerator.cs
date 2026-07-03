@@ -24,7 +24,8 @@ namespace Files.App.Utils.Storage
 			Win32PInvoke.WIN32_FIND_DATA findData,
 			CancellationToken cancellationToken,
 			int countLimit,
-			Func<List<ListedItem>, Task> intermediateAction
+			Func<List<ListedItem>, Task> intermediateAction,
+			bool preloadIcons = true
 		)
 		{
 			var sampler = new IntervalSampler(500);
@@ -36,73 +37,82 @@ namespace Files.App.Utils.Storage
 
 			var isGitRepo = GitHelpers.IsRepositoryEx(path, out var repoPath) && !string.IsNullOrEmpty((await GitHelpers.GetRepositoryHead(repoPath))?.Name);
 
-			do
+			try
 			{
-				var isSystem = ((FileAttributes)findData.dwFileAttributes & FileAttributes.System) == FileAttributes.System;
-				var isHidden = ((FileAttributes)findData.dwFileAttributes & FileAttributes.Hidden) == FileAttributes.Hidden;
-				var startWithDot = findData.cFileName.StartsWith('.');
-				if ((!isHidden ||
-					(userSettingsService.FoldersSettingsService.ShowHiddenItems &&
-					(!isSystem || userSettingsService.FoldersSettingsService.ShowProtectedSystemFiles))) &&
-					(!startWithDot || userSettingsService.FoldersSettingsService.ShowDotFiles))
+				do
 				{
-					if (((FileAttributes)findData.dwFileAttributes & FileAttributes.Directory) != FileAttributes.Directory)
+					var isSystem = ((FileAttributes)findData.dwFileAttributes & FileAttributes.System) == FileAttributes.System;
+					var isHidden = ((FileAttributes)findData.dwFileAttributes & FileAttributes.Hidden) == FileAttributes.Hidden;
+					var startWithDot = findData.cFileName.StartsWith('.');
+					if ((!isHidden ||
+						(userSettingsService.FoldersSettingsService.ShowHiddenItems &&
+						(!isSystem || userSettingsService.FoldersSettingsService.ShowProtectedSystemFiles))) &&
+						(!startWithDot || userSettingsService.FoldersSettingsService.ShowDotFiles))
 					{
-						var file = await GetFile(findData, path, isGitRepo, cancellationToken);
-						if (file is not null)
+						if (((FileAttributes)findData.dwFileAttributes & FileAttributes.Directory) != FileAttributes.Directory)
 						{
-							file.PreloadedIconData = await iconCacheService.GetIconAsync(file.ItemPath, file.FileExtension, false);
-							tempList.Add(file);
-							++count;
+							var file = await GetFile(findData, path, isGitRepo, cancellationToken);
+							if (file is not null)
+							{
+								if (preloadIcons)
+									file.PreloadedIconData = await iconCacheService.GetIconAsync(file.ItemPath, file.FileExtension, false);
 
-							if (userSettingsService.FoldersSettingsService.AreAlternateStreamsVisible)
-							{
-								tempList.AddRange(EnumAdsForPath(file.ItemPath, file));
-							}
-						}
-					}
-					else if (((FileAttributes)findData.dwFileAttributes & FileAttributes.Directory) == FileAttributes.Directory)
-					{
-						if (findData.cFileName != "." && findData.cFileName != "..")
-						{
-							var folder = await GetFolder(findData, path, isGitRepo, cancellationToken);
-							if (folder is not null)
-							{
-								folder.PreloadedIconData = await iconCacheService.GetIconAsync(folder.ItemPath, null, true);
-								tempList.Add(folder);
+								tempList.Add(file);
 								++count;
 
 								if (userSettingsService.FoldersSettingsService.AreAlternateStreamsVisible)
-									tempList.AddRange(EnumAdsForPath(folder.ItemPath, folder));
-
-								if (CalculateFolderSizes)
 								{
-									if (folderSizeProvider.TryGetSize(folder.ItemPath, out var size))
-									{
-										folder.FileSizeBytes = (long)size;
-										folder.FileSize = size.ToSizeString();
-									}
+									tempList.AddRange(EnumAdsForPath(file.ItemPath, file));
+								}
+							}
+						}
+						else if (((FileAttributes)findData.dwFileAttributes & FileAttributes.Directory) == FileAttributes.Directory)
+						{
+							if (findData.cFileName != "." && findData.cFileName != "..")
+							{
+								var folder = await GetFolder(findData, path, isGitRepo, cancellationToken);
+								if (folder is not null)
+								{
+									if (preloadIcons)
+										folder.PreloadedIconData = await iconCacheService.GetIconAsync(folder.ItemPath, null, true);
 
-									_ = folderSizeProvider.UpdateAsync(folder.ItemPath, cancellationToken);
+									tempList.Add(folder);
+									++count;
+
+									if (userSettingsService.FoldersSettingsService.AreAlternateStreamsVisible)
+										tempList.AddRange(EnumAdsForPath(folder.ItemPath, folder));
+
+									if (CalculateFolderSizes)
+									{
+										if (folderSizeProvider.TryGetSize(folder.ItemPath, out var size))
+										{
+											folder.FileSizeBytes = (long)size;
+											folder.FileSize = size.ToSizeString();
+										}
+
+										_ = folderSizeProvider.UpdateAsync(folder.ItemPath, cancellationToken);
+									}
 								}
 							}
 						}
 					}
-				}
 
-				if (cancellationToken.IsCancellationRequested || count == countLimit)
-					break;
+					if (cancellationToken.IsCancellationRequested || count == countLimit)
+						break;
 
-				if (intermediateAction is not null && (count == 32 || sampler.CheckNow()))
-				{
-					await intermediateAction(tempList);
+					if (intermediateAction is not null && (count == 32 || sampler.CheckNow()))
+					{
+						await intermediateAction(tempList);
 
-					// clear the temporary list every time we do an intermediate action
-					tempList.Clear();
-				}
-			} while (Win32PInvoke.FindNextFile(hFile, out findData));
-
-			Win32PInvoke.FindClose(hFile);
+						// clear the temporary list every time we do an intermediate action
+						tempList.Clear();
+					}
+				} while (Win32PInvoke.FindNextFile(hFile, out findData));
+			}
+			finally
+			{
+				Win32PInvoke.FindClose(hFile);
+			}
 
 			return tempList;
 		}

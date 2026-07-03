@@ -7,6 +7,34 @@ namespace Files.App.Data.Models
 {
 	public sealed partial class ColumnsViewModel : ObservableObject
 	{
+		public static readonly string[] DefaultColumnOrder =
+		[
+			"GitStatus",
+			"GitLastCommitDate",
+			"GitLastCommitMessage",
+			"GitCommitAuthor",
+			"GitLastCommitSha",
+			"Tag",
+			"Path",
+			"OriginalPath",
+			"DateDeleted",
+			"DateModified",
+			"DateCreated",
+			"ItemType",
+			"Size",
+			"Status",
+		];
+
+		private string columnOrder = string.Join(',', DefaultColumnOrder);
+		public string ColumnOrder
+		{
+			get => columnOrder;
+			set => SetProperty(ref columnOrder, NormalizeColumnOrder(value));
+		}
+
+		public List<string> GetColumnOrder()
+			=> ParseColumnOrder(ColumnOrder);
+
 		private DetailsLayoutColumnItem iconColumn = new()
 		{
 			UserLength = new GridLength(24, GridUnitType.Pixel),
@@ -170,6 +198,7 @@ namespace Files.App.Data.Models
 			if (obj is ColumnsViewModel model)
 			{
 				return
+					model.ColumnOrder == ColumnOrder &&
 					model.DateCreatedColumn.Equals(DateCreatedColumn) &&
 					model.DateDeletedColumn.Equals(DateDeletedColumn) &&
 					model.DateModifiedColumn.Equals(DateModifiedColumn) &&
@@ -192,7 +221,8 @@ namespace Files.App.Data.Models
 
 		public override int GetHashCode()
 		{
-			var hashCode = DateCreatedColumn.GetHashCode();
+			var hashCode = ColumnOrder.GetHashCode();
+			hashCode = (hashCode * 397) ^ DateCreatedColumn.GetHashCode();
 			hashCode = (hashCode * 397) ^ DateDeletedColumn.GetHashCode();
 			hashCode = (hashCode * 397) ^ DateModifiedColumn.GetHashCode();
 			hashCode = (hashCode * 397) ^ ItemTypeColumn.GetHashCode();
@@ -209,6 +239,25 @@ namespace Files.App.Data.Models
 			hashCode = (hashCode * 397) ^ GitLastCommitShaColumn.GetHashCode();
 
 			return hashCode;
+		}
+
+		public static string NormalizeColumnOrder(string? order)
+			=> string.Join(',', ParseColumnOrder(order));
+
+		private static List<string> ParseColumnOrder(string? order)
+		{
+			if (string.IsNullOrWhiteSpace(order))
+				return [.. DefaultColumnOrder];
+
+			var normalizedOrder = order
+				.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+				.Where(DefaultColumnOrder.Contains)
+				.Distinct()
+				.ToList();
+
+			normalizedOrder.AddRange(DefaultColumnOrder.Except(normalizedOrder));
+
+			return normalizedOrder;
 		}
 	}
 }

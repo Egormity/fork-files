@@ -73,12 +73,40 @@ namespace Files.App.Helpers
 
 			if (renamed == ReturnResult.Success)
 			{
+				UpdateRenamedItem(item, newName, associatedInstance);
 				associatedInstance.ToolbarViewModel.CanGoForward = false;
 				await associatedInstance.RefreshIfNoWatcherExistsAsync();
 				return true;
 			}
 
 			return false;
+		}
+
+		private static void UpdateRenamedItem(ListedItem item, string newName, IShellPage associatedInstance)
+		{
+			var oldPath = item.ItemPath;
+			var parentPath = Path.GetDirectoryName(oldPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+			var newPath = string.IsNullOrWhiteSpace(parentPath)
+				? newName
+				: Path.Combine(parentPath, newName);
+
+			item.ItemNameRaw = newName;
+			item.ItemPath = newPath;
+
+			var oldDescendantPrefix = oldPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+			var newDescendantPrefix = newPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
+			foreach (var visibleItem in associatedInstance.ShellViewModel.FilesAndFolders.ToList())
+			{
+				if (ReferenceEquals(visibleItem, item) ||
+					string.IsNullOrWhiteSpace(visibleItem.ItemPath) ||
+					!visibleItem.ItemPath.StartsWith(oldDescendantPrefix, StringComparison.OrdinalIgnoreCase))
+				{
+					continue;
+				}
+
+				visibleItem.ItemPath = newDescendantPrefix + visibleItem.ItemPath[oldDescendantPrefix.Length..];
+			}
 		}
 
 		public static async Task CreateFileFromDialogResultTypeAsync(AddItemDialogItemType itemType, ShellNewEntry? itemInfo, IShellPage associatedInstance)

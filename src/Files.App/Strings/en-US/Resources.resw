@@ -4008,6 +4008,12 @@
   <data name="DetailsView" xml:space="preserve">
     <value>Details view</value>
   </data>
+  <data name="UseOptimizedDetailsTreeProjection" xml:space="preserve">
+    <value>Optimized expandable folders in Details View</value>
+  </data>
+  <data name="UseOptimizedDetailsTreeProjectionDescription" xml:space="preserve">
+    <value>Uses the new tree projection for expandable folders while it is being developed.</value>
+  </data>
   <data name="LayoutType" xml:space="preserve">
     <value>Layout type</value>
   </data>

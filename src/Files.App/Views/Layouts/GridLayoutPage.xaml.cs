@@ -830,14 +830,16 @@ namespace Files.App.Views.Layouts
 		{
 			if (sender is GridViewItem control && control.FindDescendant<UserControl>() is UserControl userControl)
 			{
-				// Handle visual states
-				// Show checkboxes when items are selected (as long as the setting is enabled)
-				// Show checkboxes when hovering over the checkbox area (regardless of the setting to hide them)
-				if (UserSettingsService.FoldersSettingsService.ShowCheckboxesWhenSelectingItems && control.IsSelected
-					|| isPointerOver)
-					VisualStateManager.GoToState(userControl, "ShowCheckbox", true);
-				else
-					VisualStateManager.GoToState(userControl, "HideCheckbox", true);
+				var showCheckbox = UserSettingsService.FoldersSettingsService.ShowCheckboxesWhenSelectingItems &&
+					(control.IsSelected || isPointerOver);
+
+				VisualStateManager.GoToState(userControl, showCheckbox ? "ShowCheckbox" : "HideCheckbox", true);
+
+				if (control.FindDescendant("SelectionCheckbox") is CheckBox checkbox)
+					checkbox.Opacity = showCheckbox ? 1 : 0;
+
+				if (control.FindDescendant("IconBox") is FrameworkElement iconBox)
+					iconBox.Opacity = showCheckbox ? 0 : (control.DataContext as ListedItem)?.Opacity ?? 1;
 			}
 		}
 	}

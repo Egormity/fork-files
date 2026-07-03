@@ -1524,7 +1524,7 @@ namespace Files.App.Views.Layouts
 			CommandsViewModel?.DropCommand?.Execute(e);
 		}
 
-		private void UpdateCollectionViewSource()
+		protected virtual void UpdateCollectionViewSource()
 		{
 			if (ParentShellPageInstance is null)
 				return;

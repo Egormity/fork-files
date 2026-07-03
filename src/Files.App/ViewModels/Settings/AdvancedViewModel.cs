@@ -386,6 +386,19 @@ namespace Files.App.ViewModels.Settings
 			}
 		}
 
+		public bool UseOptimizedDetailsTreeProjection
+		{
+			get => UserSettingsService.LayoutSettingsService.UseOptimizedDetailsTreeProjection;
+			set
+			{
+				if (value == UserSettingsService.LayoutSettingsService.UseOptimizedDetailsTreeProjection)
+					return;
+
+				UserSettingsService.LayoutSettingsService.UseOptimizedDetailsTreeProjection = value;
+				OnPropertyChanged();
+			}
+		}
+
 		public double ThumbnailCacheSizeLimit
 		{
 			get => UserSettingsService.GeneralSettingsService.ThumbnailCacheSizeLimit;

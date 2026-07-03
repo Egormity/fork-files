@@ -679,10 +679,15 @@ namespace Files.App.ViewModels
 
 			try
 			{
-				var matchingItem = filesAndFolders.ToList().FirstOrDefault(x => x.ItemPath == e.Path);
-				if (matchingItem is not null && (e.ValueState is not SizeChangedValueState.Intermediate || (long)e.NewSize > matchingItem.FileSizeBytes))
+				await dispatcherQueue.EnqueueOrInvokeAsync(() =>
 				{
-					await dispatcherQueue.EnqueueOrInvokeAsync(() =>
+					var matchingItems = filesAndFolders
+						.Concat(FilesAndFolders)
+						.Where(item => string.Equals(item.ItemPath, e.Path, StringComparison.OrdinalIgnoreCase))
+						.Distinct()
+						.ToList();
+
+					foreach (var matchingItem in matchingItems)
 					{
 						if (e.ValueState is SizeChangedValueState.None)
 						{
@@ -690,7 +695,7 @@ namespace Files.App.ViewModels
 							matchingItem.IsCalculatingSize = true;
 							matchingItem.ShowCalculatingText = true;
 						}
-						else if (e.ValueState is SizeChangedValueState.Final || (long)e.NewSize > matchingItem.FileSizeBytes)
+						else if (e.ValueState is not SizeChangedValueState.Intermediate || (long)e.NewSize > matchingItem.FileSizeBytes)
 						{
 							matchingItem.FileSizeBytes = (long)e.NewSize;
 							matchingItem.FileSize = e.NewSize.ToSizeString();
@@ -700,11 +705,12 @@ namespace Files.App.ViewModels
 								matchingItem.IsCalculatingSize = false;
 							}
 						}
+					}
 
+					if (matchingItems.Count > 0)
 						DirectoryInfoUpdated?.Invoke(this, EventArgs.Empty);
-					},
-					Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
-				}
+				},
+				Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
 			}
 			finally
 			{
@@ -1612,7 +1618,7 @@ namespace Files.App.ViewModels
 
 		public async Task LoadGitPropertiesAsync(IGitItem gitItem)
 		{
-			var getStatus = EnabledGitProperties is GitProperties.All or GitProperties.Status && !gitItem.StatusPropertiesInitialized;
+			var getStatus = EnabledGitProperties is GitProperties.All or GitProperties.Status;
 			var getCommit = EnabledGitProperties is GitProperties.All or GitProperties.Commit && !gitItem.CommitPropertiesInitialized;
 
 			if (!getStatus && !getCommit)
@@ -1650,7 +1656,7 @@ namespace Files.App.ViewModels
 										ChangeKind.Added => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Added"],
 										ChangeKind.Deleted => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Removed"],
 										ChangeKind.Modified => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Modified"],
-										ChangeKind.Untracked => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Removed"],
+										ChangeKind.Untracked => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Added"],
 										_ => null,
 									};
 									gitItem.UnmergedGitStatusName = gitItemModel.StatusHumanized;
@@ -2390,7 +2396,7 @@ namespace Files.App.ViewModels
 							if (x.Status != AsyncStatus.Canceled)
 							{
 								ReadDirectoryChangesW(hWatchDir, pBuff,
-								4096, false,
+								4096, true,
 								notifyFilters, null,
 								ref overlapped, null);
 							}
@@ -2624,6 +2630,9 @@ namespace Files.App.ViewModels
 
 							try
 							{
+								if (!IsDirectChildOfWorkingDirectory(operation.FileName))
+									continue;
+
 								switch (operation.Action)
 								{
 									case FILE_ACTION_ADDED:
@@ -2686,6 +2695,21 @@ namespace Files.App.ViewModels
 			}
 
 			Debug.WriteLine("aProcessQueueAction done: {0}", rand);
+		}
+
+		private bool IsDirectChildOfWorkingDirectory(string? path)
+		{
+			if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(WorkingDirectory))
+				return true;
+
+			var parent = Path.GetDirectoryName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+			if (string.IsNullOrWhiteSpace(parent))
+				return true;
+
+			return string.Equals(
+				parent.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+				WorkingDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+				StringComparison.OrdinalIgnoreCase);
 		}
 
 		public Task<ListedItem> AddFileOrFolderFromShellFile(ShellFileItem item)
